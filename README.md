@@ -17,6 +17,10 @@
   <sub>one file &middot; zero required dependencies &middot; <code>python gitreal.py</code> &middot; Linux / macOS / Windows / WSL2</sub>
 </p>
 
+<p align="center">
+  <a href="https://danmanreal.com/tools/git-real">Overview, limits and setup guide on danmanreal.com</a>
+</p>
+
 ---
 
 ## Get protected in three steps
