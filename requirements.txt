@@ -2,4 +2,4 @@
 #
 # Optional:
 watchdog>=4.0.0   # instant file-event updates (otherwise GIT_REAL polls). Optional.
-mcp>=1.2.0        # only needed to run the MCP server (gitreal_mcp.py). Optional.
+mcp>=1.26.0,<2    # only needed to run the MCP server (gitreal_mcp.py). Optional.

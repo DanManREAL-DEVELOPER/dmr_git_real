@@ -40,6 +40,8 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import ctypes
+import errno
 import fnmatch
 import hashlib
 import html
@@ -50,6 +52,7 @@ import pathlib
 import re
 import socketserver
 import stat
+import struct
 import subprocess
 import shutil
 import sys
@@ -64,7 +67,9 @@ with open(__file__, "rb") as _source_file:
     ENGINE_SOURCE_SHA256 = hashlib.sha256(_source_file.read()).hexdigest()
 OUTPUT_DIRNAME = ".git-real"
 DEFAULT_PORT = 8787
+FLEET_BIND_HOST = "127.0.0.1"  # the Fleet dashboard is loopback-only, never 0.0.0.0
 DEFAULT_INTERVAL = 4.0
+_FLEET_READ_LOCAL = threading.local()
 LARGE_FILE_WARN = 5_000_000          # bytes; warn about big untracked/staged files
 LARGE_FILE_CRIT = 50_000_000         # bytes; Git-LFS territory
 DEBOUNCE_SECONDS = 0.75              # collapse bursts of fs events into one rescan
@@ -260,6 +265,21 @@ def resolve_remote_identity(url: str, ssh_config_path: str | None = None) -> dic
 # ----------------------------------------------------------------------------
 # git interface (raw subprocess; no third-party deps)
 # ----------------------------------------------------------------------------
+def _fleet_work_timeout(default):
+    context = globals().get("_FLEET_READ_LOCAL")
+    deadline = getattr(context, "deadline", None)
+    if deadline is None:
+        return default
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Fleet observation work budget exceeded")
+    return min(default, remaining)
+
+
+def _fleet_checkpoint():
+    _fleet_work_timeout(float("inf"))
+
+
 class GitRepo:
     def __init__(self, root: str, *, git_environment: dict[str, str] | None = None):
         self.root = os.path.abspath(root)
@@ -267,6 +287,13 @@ class GitRepo:
         self.git_environment = None if git_environment is None else dict(git_environment)
 
     def _run(self, *args, timeout=25, input_text=None):
+        context = globals().get("_FLEET_READ_LOCAL")
+        deadline = getattr(context, "deadline", None)
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return "", 124, "Fleet observation work budget exceeded"
+            timeout = min(timeout, remaining)
         try:
             r = subprocess.run(
                 ["git", "--no-optional-locks", "-C", self.root,
@@ -498,6 +525,32 @@ class GitRepo:
             self.read_errors.append("Staged blob size inventory is incomplete")
         return sizes
 
+    def branch_retirement(self) -> dict:
+        """Governed branch retirement receipts and any unfinished run (metadata only)."""
+        data = {"complete": False, "pending": "unknown", "receipt_count": None}
+        out, rc, _ = self._run("rev-parse", "--path-format=absolute", "--git-common-dir")
+        if rc or not out.strip():
+            return data
+        common = out.rstrip("\n")
+        pending = os.path.join(common, RETIREMENT_PENDING)
+        folder = os.path.join(common, RETIREMENT_DIRNAME)
+        try:
+            data["pending"] = "present" if os.path.lexists(pending) else "absent"
+            count = 0
+            if os.path.lexists(folder):
+                if not stat.S_ISDIR(os.lstat(folder).st_mode):
+                    raise OSError("retirement folder is not ordinary")
+                with os.scandir(folder) as runs:
+                    for run in runs:
+                        if run.is_dir(follow_symlinks=False) and os.path.isfile(os.path.join(run.path, "receipt.json")):
+                            count += 1
+                            if count > 10_000:
+                                raise OSError("retirement receipts exceed the bounded inventory")
+            data.update(receipt_count=count, complete=True, folder=folder)
+        except OSError:
+            data["complete"] = False
+        return data
+
     def operation_markers(self) -> dict:
         names = ("index.lock", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD",
                  "rebase-merge", "rebase-apply", "sequencer", "BISECT_START")
@@ -634,7 +687,7 @@ class GitRepo:
         try:
             r = subprocess.run(
                 ["git", "-C", self.root, "apply", "--reverse", "--check", "-"],
-                input=patch, capture_output=True, text=True, timeout=15,
+                input=patch, capture_output=True, text=True, timeout=_fleet_work_timeout(15),
             )
             return r.returncode == 0
         except Exception:  # noqa: BLE001
@@ -824,8 +877,10 @@ class GitRepo:
                 raise exc
 
             for directory, dirs, files in os.walk(objects, followlinks=False, onerror=walk_error):
+                _fleet_checkpoint()
                 dirs.sort()
                 for name in sorted(dirs + files):
+                    _fleet_checkpoint()
                     path = os.path.join(directory, name)
                     info = os.lstat(path)
                     if stat.S_ISLNK(info.st_mode) or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
@@ -941,11 +996,47 @@ def classify_untracked(root: str, path: str) -> str:
 
 
 def artifact_hint(path: str) -> bool:
-    """A name-based review hint, deliberately NOT deletion evidence."""
-    base = path.rstrip("/").split("/")[-1]
-    if any(part in JUNK_DIR_NAMES for part in path.split("/")):
+    """A name-based review hint, deliberately NOT deletion evidence.
+
+    Directory names count only as directories: a file named ``target`` or ``out``
+    is not a ``target/`` or ``out/`` tree. Untracked directories arrive as ``dir/``.
+    """
+    parts = path.rstrip("/").split("/")
+    directories = parts if path.endswith("/") else parts[:-1]
+    if any(part in JUNK_DIR_NAMES for part in directories):
         return True
-    return any(r.match(base) for r in JUNK_FILE_RULES)
+    return any(r.match(parts[-1]) for r in JUNK_FILE_RULES)
+
+
+REVIEWED_ARTIFACTS_FILE = ".gitreal-reviewed-artifacts"
+
+
+def reviewed_artifact_entries(repo) -> list:
+    """Reviewed exceptions to the artifact-name rule, read from HEAD only.
+
+    One repository-relative path per line; an entry ending in ``/`` covers that
+    directory. Blank lines and ``#`` comments are ignored, and absolute or ``..``
+    entries are rejected. HEAD, not the index or working tree, is the reference: an
+    exception applies only after its own commit, so it is always a separate,
+    reviewable change and can never admit the files staged beside it.
+    """
+    out, rc, _ = repo._run("show", "HEAD:" + REVIEWED_ARTIFACTS_FILE, timeout=30)
+    if rc:
+        return []
+    entries = []
+    for line in out.splitlines():
+        entry = line.strip()
+        if not entry or entry.startswith("#"):
+            continue
+        if entry.startswith("/") or ".." in entry.rstrip("/").split("/"):
+            continue
+        entries.append(entry)
+    return entries
+
+
+def _reviewed_artifact(path: str, entries: list) -> bool:
+    path = path.rstrip("/")
+    return any((path + "/").startswith(e) if e.endswith("/") else path == e for e in entries)
 
 
 def mark_established_paths(repo, files: list) -> None:
@@ -953,11 +1044,18 @@ def mark_established_paths(repo, files: list) -> None:
 
     An artifact-like path is established when HEAD already tracks that path, files
     under the same artifact-named directory (e.g. a vendored ``vendor/`` tree), or a
-    same-rule file in the same directory. A large file is established when its HEAD
-    version was already large, so the change is stored as a delta. HEAD, not the
-    index, is the reference: freshly staged files never establish themselves.
+    same-rule file in the same directory. A path listed in HEAD's reviewed
+    exceptions file is established as ``"reviewed"``. A large file is established
+    when its HEAD version was already large, so the change is stored as a delta.
+    HEAD, not the index, is the reference: freshly staged files never establish
+    themselves.
     """
     if any(f.get("artifact_candidate") for f in files):
+        reviewed = reviewed_artifact_entries(repo)
+        for f in files:
+            if (f.get("artifact_candidate") and f.get("category") != "junk"
+                    and _reviewed_artifact(f["path"], reviewed)):
+                f["artifact_established"] = "reviewed"
         out, rc, _ = repo._run("ls-tree", "-r", "-z", "--name-only", "HEAD", timeout=120)
         if rc == 0:
             committed, dirs, names = set(), set(), {}
@@ -970,7 +1068,8 @@ def mark_established_paths(repo, files: list) -> None:
                     dirs.add("/".join(parts[:i]) + "/")
                 names.setdefault("/".join(parts[:-1]), []).append(parts[-1])
             for f in files:
-                if not f.get("artifact_candidate") or f.get("category") == "junk":
+                if (not f.get("artifact_candidate") or f.get("category") == "junk"
+                        or f.get("artifact_established") == "reviewed"):
                     continue
                 path = f["path"].rstrip("/")
                 parts = path.split("/")
@@ -1084,8 +1183,7 @@ def compute_scores(state: dict) -> dict:
     n_untracked = max(len(untracked_new), len(st.get("untracked") or []))
     commit_files = [f for f in files if f.get("staged")] if n_staged else files
     recorded_files = [f for f in commit_files if f.get("x") != "D"]
-    # Paths that follow what HEAD already tracks are review notes, not blocks
-    # (Dan 2026-10-09: GIT_REAL must not block agents on legitimate work).
+    # Paths that follow what HEAD already tracks are review notes, not blocks.
     untracked_junk = [f for f in recorded_files if (f.get("artifact_candidate") or f.get("category") == "junk")
                       and not f.get("artifact_established")]
     established_artifacts = [f for f in recorded_files if f.get("artifact_established")]
@@ -1123,11 +1221,18 @@ def compute_scores(state: dict) -> dict:
             _lg = ", ".join(f"{f['path']} ({human_size(f.get('size', 0))})" for f in large_files[:3])
             _lm = f" +{len(large_files) - 3} more" if len(large_files) > 3 else ""
             sc_reasons.append(f"{len(large_files)} large file(s) - will bloat history: {_lg}{_lm}.")
-        if established_artifacts:
-            _en = ", ".join(f["path"] for f in established_artifacts[:3])
-            _em = f" +{len(established_artifacts) - 3} more" if len(established_artifacts) > 3 else ""
-            sc_reasons.append(f"Review note: {len(established_artifacts)} artifact-like path(s) follow a location "
+        reviewed_artifacts = [f for f in established_artifacts if f.get("artifact_established") == "reviewed"]
+        located_artifacts = [f for f in established_artifacts if f.get("artifact_established") != "reviewed"]
+        if located_artifacts:
+            _en = ", ".join(f["path"] for f in located_artifacts[:3])
+            _em = f" +{len(located_artifacts) - 3} more" if len(located_artifacts) > 3 else ""
+            sc_reasons.append(f"Review note: {len(located_artifacts)} artifact-like path(s) follow a location "
                               f"HEAD already tracks: {_en}{_em}.")
+        if reviewed_artifacts:
+            _rn = ", ".join(f["path"] for f in reviewed_artifacts[:3])
+            _rm = f" +{len(reviewed_artifacts) - 3} more" if len(reviewed_artifacts) > 3 else ""
+            sc_reasons.append(f"Review note: {len(reviewed_artifacts)} artifact-like path(s) are listed in HEAD's "
+                              f"{REVIEWED_ARTIFACTS_FILE}: {_rn}{_rm}.")
         if changed_large:
             _cl = ", ".join(f"{f['path']} ({human_size(f.get('size', 0))})" for f in changed_large[:3])
             sc_reasons.append(f"Review note: {len(changed_large)} file(s) already large in HEAD changed; "
@@ -1285,10 +1390,19 @@ ACTION_SCOPES = {
     "switch_branch": "git switch --no-guess --no-overwrite-ignore --no-recurse-submodules <existing local branch>",
     "fast_forward": "on main, git -c submodule.recurse=false merge --ff-only --no-autostash --no-overwrite-ignore <resolved branch OID>",
     "delete_branch": "on main, git branch -d -- <non-current integrated local branch>; never -D",
+    "retire_branch": ("on main, preserve an unintegrated local branch, its reflog-only history and any linked "
+                      "worktree (exact index plus a physical payload of every file, folder and symlink) in a "
+                      "self-contained local recovery set verified by an actual restore, then remove that worktree "
+                      "and delete exactly refs/heads/<name> at the inspected OID. Assessment only. "
+                      "No backup, restore or removal is executed by this tool."),
     "push_origin": "git push --no-force --no-follow-tags --recurse-submodules=no origin <inspected main OID>:refs/heads/main",
+    "push_origin_initial": "git push --no-force --no-follow-tags --recurse-submodules=no origin <inspected main OID>:refs/heads/main; initial attempt with absent local origin/main",
 }
-REF_ACTIONS = ("create_branch", "switch_branch", "fast_forward", "delete_branch", "push_origin")
-REF_MAX_WORKTREE_ENTRIES = 50_000
+REF_ACTIONS = ("create_branch", "switch_branch", "fast_forward", "delete_branch", "push_origin", "push_origin_initial",
+               "retire_branch")
+RETIREMENT_DIRNAME = "dmr-branch-retirement"
+RETIREMENT_PENDING = "dmr-branch-retirement.pending"
+REF_MAX_WORKTREE_ENTRIES = 200_000
 STATUS_FILTER_MAX_PATHS = 200_000
 STATUS_FILTER_BATCH_SIZE = 4096
 REF_MAX_AGE_SECONDS = 60
@@ -1328,6 +1442,7 @@ def _maintenance_hazards(state: dict) -> list[str]:
             location = os.path.join(gitdir, folder)
             if os.path.isdir(location):
                 for directory, dirs, files in os.walk(location, onerror=walk_error):
+                    _fleet_checkpoint()
                     if (any(name.endswith(".lock") for name in dirs + files)
                             or (folder == "objects" and directory == location
                                 and any(name.startswith("tmp_obj") for name in files))):
@@ -1579,6 +1694,7 @@ def _reflog_fingerprint(gitdirs: set[str]) -> str:
         def walk_error(exc):
             raise exc
         for folder, dirs, files in os.walk(location, followlinks=False, onerror=walk_error):
+            _fleet_checkpoint()
             for name in dirs + files:
                 path = os.path.join(folder, name)
                 info = os.lstat(path)
@@ -1638,6 +1754,7 @@ def _ref_operation_inputs(repo: GitRepo, state: dict) -> tuple[dict, dict]:
             def walk_error(exc):
                 raise exc
             for folder, dirs, files in os.walk(location, followlinks=False, onerror=walk_error):
+                _fleet_checkpoint()
                 for name in dirs + files:
                     info = os.lstat(os.path.join(folder, name))
                     if name.endswith(".lock"):
@@ -1752,6 +1869,10 @@ def _ref_operation_inputs(repo: GitRepo, state: dict) -> tuple[dict, dict]:
 
 def _branch_recovery_tips(repo: GitRepo, target: str) -> list[str]:
     path = _ref_read(repo, "rev-parse", "--path-format=absolute", "--git-path", "logs/" + target).rstrip("\n")
+    return _reflog_file_tips(path)
+
+
+def _reflog_file_tips(path: str) -> list[str]:
     if not os.path.lexists(path):
         return []
     if not stat.S_ISREG(os.lstat(path).st_mode):
@@ -1811,6 +1932,61 @@ def _checkout_collisions(root: str, head: dict, target: dict, working: dict) -> 
             elif not stat.S_ISDIR(info[0]) and not (prefix in head and prefix not in target):
                 return True
     return False
+
+
+def _require_absent_tracking(repo: GitRepo, common_gitdir: str, tracking: str,
+                             refs: dict, symrefs: dict) -> None:
+    if tracking in refs or tracking in symrefs:
+        raise ValueError("Initial push requires absent local origin/main; use push_origin when tracking exists.")
+    # for-each-ref can omit a dangling symbolic ref. Absence must not be inferred
+    # from that omission or from a malformed loose ref that Git cannot resolve.
+    out, rc, err = repo._run("symbolic-ref", "-q", tracking)
+    if rc != 1 or out or err or os.path.lexists(os.path.join(common_gitdir, tracking)):
+        raise ValueError("Initial push requires proven absent, nonsymbolic local origin/main tracking metadata.")
+
+
+def _retire_worktree_evidence(worktree: dict, primary_root: str) -> dict:
+    """Bound everything a linked worktree removal would destroy. Read-only."""
+    path = worktree.get("path")
+    if not isinstance(path, str) or path != os.path.realpath(path) or path == primary_root:
+        raise ValueError("The holding worktree path is not a canonical linked worktree.")
+    if worktree.get("locked"):
+        raise ValueError("A locked worktree is outside retirement support; it keeps its branch.")
+    wrepo = GitRepo(path)
+    if wrepo.toplevel() != path:
+        raise ValueError("The holding worktree root is not proven.")
+    preflight = _ref_inspection_preflight(wrepo)
+    if preflight["head_oid"] != worktree.get("HEAD"):
+        raise ValueError("The holding worktree HEAD changed during inspection; refresh.")
+    st, index, markers = wrepo.status(), wrepo.index_inventory(), wrepo.operation_markers()
+    if wrepo.read_errors or st.get("ok") is not True or st.get("complete") is not True:
+        raise ValueError("The holding worktree's status or index evidence is incomplete.")
+    if (st.get("conflicts") or st.get("submodules") or index.get("unmerged_paths")
+            or index.get("hidden_paths") or index.get("gitlinks")):
+        raise ValueError("Conflicted, submodule or status-hidden worktree work is outside retirement support.")
+    if markers.get("index_locked") or markers.get("active_operations"):
+        raise ValueError("The holding worktree has an index lock or an unfinished Git operation.")
+    gitdir = _ref_read(wrepo, "rev-parse", "--path-format=absolute", "--git-dir").rstrip("\n")
+    if gitdir != os.path.realpath(gitdir) or not stat.S_ISDIR(os.lstat(gitdir).st_mode):
+        raise ValueError("The holding worktree's Git directory is not ordinary.")
+    index_path = os.path.join(gitdir, "index")
+    index_sha = None
+    if os.path.lexists(index_path):
+        if not stat.S_ISREG(os.lstat(index_path).st_mode):
+            raise ValueError("The holding worktree index is not an ordinary file.")
+        with open(index_path, "rb") as stream:
+            index_sha = hashlib.sha256(stream.read()).hexdigest()
+    working = _worktree_metadata(path)
+    return {
+        "path": path, "gitdir": gitdir, "head_oid": worktree["HEAD"],
+        "inspection_preflight": preflight,
+        "status_fingerprint": _metadata_digest(st), "index_fingerprint": index.get("fingerprint"),
+        "index_file_sha256": index_sha, "worktree_fingerprint": _metadata_digest(working),
+        "reflogs_fingerprint": _reflog_fingerprint({gitdir}),
+        "head_reflog_tips": _reflog_file_tips(os.path.join(gitdir, "logs", "HEAD")),
+        "dirty": {"staged": len(st.get("staged", [])), "modified": len(st.get("modified", [])),
+                  "untracked": len(st.get("untracked", []))},
+    }
 
 
 def _assess_ref_action(state: dict, operation: str, target: str | None,
@@ -1875,7 +2051,7 @@ def _assess_ref_action(state: dict, operation: str, target: str | None,
                     w.get("branch") == target for w in state["worktrees"]
                     if os.path.realpath(w["path"]) != state["root"]):
                 reasons.append("Another worktree holds the target branch; occupancy cannot be bypassed.")
-        if operation in ("fast_forward", "delete_branch", "push_origin") and inputs["head_ref"] != "refs/heads/main":
+        if operation in ("fast_forward", "delete_branch", "push_origin", "push_origin_initial", "retire_branch") and inputs["head_ref"] != "refs/heads/main":
             reasons.append("This bounded operation requires the inspected current main branch.")
         if operation in ("switch_branch", "fast_forward"):
             st = state["status"]
@@ -1908,7 +2084,28 @@ def _assess_ref_action(state: dict, operation: str, target: str | None,
                 if upstream not in refs or upstream in details["symrefs"]:
                     raise ValueError("The deletion upstream is not an exact known local ref.")
                 commits.append(refs[upstream])
-        if operation == "push_origin":
+        if operation == "retire_branch":
+            if target in (inputs["head_ref"], "refs/heads/main"):
+                reasons.append("The current or main branch cannot be retired.")
+            if (state.get("branch_retirement") or {}).get("pending") != "absent":
+                reasons.append("An earlier branch retirement is unfinished or unreadable; "
+                               "recover the interrupted operation using its original recovery procedure first.")
+            branch_tips = _branch_recovery_tips(repo, target)
+            holders = [w for w in state["worktrees"] if w.get("branch") == target]
+            plan = {"branch_reflog_tips": branch_tips, "worktree": None,
+                    "branch_config_keys": sorted(k for k in config if k.startswith("branch." + branch + "."))}
+            if any(os.path.realpath(w["path"]) == state["root"] for w in holders):
+                reasons.append("The primary checkout holds the target branch.")
+            elif len(holders) > 1:
+                reasons.append("More than one worktree claims the target branch.")
+            elif holders:
+                plan["worktree"] = _retire_worktree_evidence(holders[0], state["root"])
+            worktree_tips = plan["worktree"]["head_reflog_tips"] if plan["worktree"] else []
+            commits.extend(branch_tips + worktree_tips)
+            evidence.update(retirement_plan=plan,
+                            preserve_commits=sorted({target_oid, *branch_tips, *worktree_tips}),
+                            recovery_tip_count=len(branch_tips))
+        if operation in ("push_origin", "push_origin_initial"):
             if target != "refs/heads/main" or target_oid != head:
                 reasons.append("Only the inspected main tip may be pushed to origin/main.")
             fetch = _ref_read(repo, "remote", "get-url", "--all", "origin").splitlines()
@@ -1931,9 +2128,13 @@ def _assess_ref_action(state: dict, operation: str, target: str | None,
             if len(mappings) != 1 or mappings[0].removeprefix("+") not in supported:
                 raise ValueError("The existing origin must have one unambiguous main-to-origin/main tracking mapping.")
             remote_oid = refs.get(tracking)
-            if not remote_oid or tracking in details["symrefs"]:
-                raise ValueError("Exact existing origin/main local tracking commit evidence is required; no live remote state is inferred.")
-            commits.append(remote_oid)
+            if operation == "push_origin_initial":
+                _require_absent_tracking(repo, inputs["common_gitdir"], tracking, refs, details["symrefs"])
+                evidence.update(tracking_state="ABSENT_LOCAL_REF", initial_push_attempt=True)
+            else:
+                if not remote_oid or tracking in details["symrefs"]:
+                    raise ValueError("Exact existing origin/main local tracking commit evidence is required; no live remote state is inferred.")
+                commits.append(remote_oid)
             evidence.update(remote="origin", destination_ref="refs/heads/main", tracking_ref=tracking,
                             origin_main_oid=remote_oid, remote_verification="LOCAL_TRACKING_REFS_ONLY",
                             remote_verified=False, origin_url_sha256=hashlib.sha256(url.encode("utf-8", "surrogateescape")).hexdigest())
@@ -1942,6 +2143,38 @@ def _assess_ref_action(state: dict, operation: str, target: str | None,
                             input_text="\n".join(unique) + "\n").splitlines()
         if objects != [oid + " commit" for oid in unique]:
             raise ValueError("All inspected history tips must be complete commit objects.")
+        if operation == "retire_branch" and inputs["head_ref"] == "refs/heads/main" and target_oid:
+            ahead_raw = _ref_read(repo, "rev-list", "--count", f"{head}..{target_oid}").strip()
+            if not ahead_raw.isdigit():
+                raise ValueError("Could not count target branch commits not in main.")
+            extra_tips = [oid for oid in evidence["preserve_commits"] if oid != target_oid]
+            reflog_not_in_main = 0
+            if extra_tips:
+                extra_raw = _ref_read(repo, "rev-list", "--count", *extra_tips, f"^{head}", f"^{target_oid}").strip()
+                if not extra_raw.isdigit():
+                    raise ValueError("Could not count reflog-only branch commits not in main.")
+                reflog_not_in_main = int(extra_raw)
+            wt = (evidence.get("retirement_plan") or {}).get("worktree")
+            if wt:
+                dirty = wt.get("dirty") or {}
+                staged = int(dirty.get("staged", 0))
+                modified = int(dirty.get("modified", 0))
+                untracked = int(dirty.get("untracked", 0))
+                total_unsaved = staged + modified + untracked
+                unsaved = {
+                    "present": total_unsaved > 0, "worktree_path": wt.get("path"),
+                    "staged": staged, "modified": modified, "untracked": untracked, "total": total_unsaved,
+                }
+            else:
+                unsaved = {
+                    "present": False, "worktree_path": None,
+                    "staged": 0, "modified": 0, "untracked": 0, "total": 0,
+                }
+            evidence.update(
+                commits_not_in_main=int(ahead_raw),
+                reflog_commits_not_in_main=reflog_not_in_main,
+                unsaved_changes=unsaved,
+            )
         def ancestor(base, tip, reason):
             _, rc, err = repo._run("merge-base", "--is-ancestor", base, tip)
             if rc == 1 and not err:
@@ -1958,12 +2191,21 @@ def _assess_ref_action(state: dict, operation: str, target: str | None,
                 ancestor(target_oid, refs[evidence["upstream_ref"]], "Nonforcing git branch -d would reject the configured upstream; preserve the branch.")
         elif operation == "push_origin":
             ancestor(evidence["origin_main_oid"], head, "Main does not fast-forward the local origin/main tracking tip; nonforcing push is unproven.")
-        final, _ = _ref_operation_inputs(repo, state)
+        final, final_details = _ref_operation_inputs(repo, state)
         if final != inputs:
             raise ValueError("Operation inputs changed during target inspection; refresh.")
+        if operation == "retire_branch" and evidence["retirement_plan"]["worktree"]:
+            holder = next(w for w in state["worktrees"] if w.get("branch") == target)
+            if _retire_worktree_evidence(holder, state["root"]) != evidence["retirement_plan"]["worktree"]:
+                raise ValueError("The holding worktree changed during inspection; refresh.")
+        if operation == "push_origin_initial":
+            _require_absent_tracking(repo, inputs["common_gitdir"], tracking,
+                                     final_details["refs"], final_details["symrefs"])
         binding = "sha256:" + _metadata_digest({
             "operation": operation, "target": target, "inputs": inputs,
             "checkout_attributes_fingerprint": evidence.get("checkout_attributes_fingerprint"),
+            **({"retirement_plan": evidence.get("retirement_plan"),
+                "preserve_commits": evidence.get("preserve_commits")} if operation == "retire_branch" else {}),
         })
         evidence.update(input_binding=binding, binding_inputs=inputs,
                         refs_fingerprint=inputs["refs_fingerprint"], config_fingerprint=inputs["config_fingerprint"],
@@ -1987,6 +2229,8 @@ def assess_action(state: dict, operation: str | None, target: str | None = None,
     reasons = []
     resolved_target = None
     evidence = {}
+    if state.get("path_defaulted"):
+        reasons.append("A default-path read is diagnostic only. Supply the repository path explicitly.")
     if operation not in ACTION_SCOPES:
         reasons.append("An explicit supported operation is required; no blanket discard approval exists.")
     if (state.get("schema_version") != SCHEMA_VERSION or state.get("is_repo") is not True
@@ -2056,11 +2300,45 @@ def assess_action(state: dict, operation: str | None, target: str | None = None,
             if not proof["safe"]:
                 reasons.extend(proof["reasons"])
     safe = not reasons
+    if safe and operation == "retire_branch":
+        commits_out = int(evidence.get("commits_not_in_main", 0))
+        reflog_out = int(evidence.get("reflog_commits_not_in_main", 0))
+        c_word = "commit" if commits_out == 1 else "commits"
+        r_word = "commit" if reflog_out == 1 else "commits"
+        if commits_out > 0:
+            extra_reflog = f" Plus {reflog_out} reflog-only {r_word} not in main." if reflog_out else ""
+            commit_msg = (
+                f"Retirement assessment only, verified recovery required (NOT merged into main): "
+                f"{commits_out} {c_word} on this branch {'is' if commits_out == 1 else 'are'} not in main.{extra_reflog}"
+            )
+        elif reflog_out > 0:
+            commit_msg = (
+                f"Retirement assessment only, verified recovery required: 0 branch-tip commits are not in main, "
+                f"plus {reflog_out} reflog-only {r_word} not in main."
+            )
+        else:
+            commit_msg = (
+                "Retirement assessment only, verified recovery required: 0 commits on this branch are not in main."
+            )
+        unsaved = evidence.get("unsaved_changes") or {}
+        if unsaved.get("present"):
+            parts = [f"{unsaved[k]} {k}" for k in ("staged", "modified", "untracked") if unsaved.get(k)]
+            unsaved_msg = (
+                f"Unsaved-to-Git changes in holding worktree ({unsaved['total']} total: {', '.join(parts)}) "
+                f"- not committed to Git."
+            )
+        elif unsaved.get("worktree_path"):
+            unsaved_msg = "Unsaved-to-Git changes: none in holding worktree."
+        else:
+            unsaved_msg = "Unsaved-to-Git changes: none (no linked worktree holds this branch)."
+        action_reasons = [commit_msg, unsaved_msg]
+    else:
+        action_reasons = reasons or ["No detected data-loss hazard within this exact operation's scope."]
     return {
         "operation": operation, "target": target, "resolved_target": resolved_target,
         "scope": ACTION_SCOPES.get(operation, "unsupported or unspecified"),
         "safe": safe, "decision": "ALLOW" if safe else "BLOCK",
-        "reasons": reasons or ["No detected data-loss hazard within this exact operation's scope."],
+        "reasons": action_reasons,
         "root": state.get("root"), "head_oid": st.get("oid"),
         "index_fingerprint": index.get("fingerprint"),
         "refs_fingerprint": state.get("refs_fingerprint") if operation == "maintain_objects" else None,
@@ -2476,6 +2754,10 @@ def closeout_state(state: dict) -> dict:
     )
     if storage_complete and storage["maintenance_required"]:
         remaining.append("object_storage_maintenance")
+    retirement = state.get("branch_retirement")
+    if isinstance(retirement, dict) and retirement.get("pending") != "absent":
+        # An interrupted governed retirement keeps its receipt and marker until it is finished.
+        remaining.append("branch_retirement_unfinished")
     complete = (state.get("read_complete") is True and state.get("is_repo") is True
                 and state.get("topology", {}).get("kind") == "own_repo"
                 and storage_complete)
@@ -2533,6 +2815,7 @@ def build_state(repo: GitRepo, config: dict) -> dict:
         "engine_source_sha256": ENGINE_SOURCE_SHA256,
         "publication_id": os.urandom(16).hex(),
         "request_id": config.get("request_id"),
+        "path_defaulted": bool(config.get("path_defaulted")),
         "secret_scan_state": "SKIPPED_BY_OWNER_POLICY",
         "remote_verification": "LOCAL_TRACKING_REFS_ONLY",
         "generated_at": now.isoformat(timespec="seconds"),
@@ -2691,9 +2974,11 @@ def build_state(repo: GitRepo, config: dict) -> dict:
     state["stale_worktree_count"] = sum(bool(w.get("prunable")) for w in state["worktrees"])
     state.update(repo.operation_markers())
     refs = repo.refs_inventory()
+    state["refs"] = refs
     state["refs_fingerprint"] = hashlib.sha256(
         json.dumps(refs, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     state["object_storage"] = repo.object_storage()
+    state["branch_retirement"] = repo.branch_retirement()
     if state["object_storage"]["complete"] is not True:
         repo.read_errors.extend(state["object_storage"]["errors"] or ["Object storage inventory incomplete"])
     if bool(refs.get("refs/stash")) != bool(state["stashes"]):
@@ -2842,7 +3127,8 @@ def build_state(repo: GitRepo, config: dict) -> dict:
     suggestions = []
     present = set()
     for f in files:
-        if not f.get("untracked") or not f.get("artifact_candidate"):
+        if (not f.get("untracked") or not f.get("artifact_candidate")
+                or f.get("artifact_established") == "reviewed"):
             continue
         base = f["path"].rstrip("/").split("/")[-1]
         # find a suggestion key contained in the path
@@ -2907,26 +3193,45 @@ def _read_gitignore_lines(root: str) -> set[str]:
 
 
 def add_to_gitignore(root: str, pattern: str) -> bool:
+    """Append to one ordinary, unshared file belonging to the selected root."""
+    if not isinstance(pattern, str) or any(c in pattern for c in ("\n", "\r", "\0")):
+        return False
     pattern = pattern.strip()
-    if not pattern or any(c in pattern for c in ("\n", "\r", "\0")):
+    if not pattern:
         return False
-    if os.path.islink(os.path.join(root, ".gitignore")):
-        return False
-    existing = _read_gitignore_lines(root)
-    if pattern in existing:
-        return True
-    p = os.path.join(root, ".gitignore")
+    path = os.path.join(root, ".gitignore")
     try:
-        prefix = ""
-        if os.path.isfile(p):
-            with open(p, "rb") as fh:
-                data = fh.read()
-            if data and not data.endswith(b"\n"):
-                prefix = "\n"
-        with open(p, "a", encoding="utf-8") as fh:
-            fh.write(f"{prefix}{pattern}\n")
+        # Check before opening special files. Recheck the open handle against
+        # the directory entry before writing, even on hosts without O_NOFOLLOW.
+        try:
+            previous = os.lstat(path)
+        except FileNotFoundError:
+            previous = None
+        flags = (os.O_RDWR | os.O_APPEND | getattr(os, "O_BINARY", 0)
+                 | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        if previous is None:
+            flags |= os.O_CREAT | os.O_EXCL
+        elif not stat.S_ISREG(previous.st_mode) or previous.st_nlink != 1:
+            return False
+        encoded = pattern.encode("utf-8")
+        with os.fdopen(os.open(path, flags, 0o666), "r+b") as file:
+            opened = os.fstat(file.fileno())
+            if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1
+                    or (previous is not None and not os.path.samestat(previous, opened))):
+                return False
+            data = file.read()
+            if any(line.strip() == encoded for line in data.splitlines()):
+                return True
+            current = os.lstat(path)
+            if (not stat.S_ISREG(current.st_mode) or current.st_nlink != 1
+                    or not os.path.samestat(current, opened)):
+                return False
+            newline = os.linesep.encode("ascii")
+            prefix = newline if data and not data.endswith(b"\n") else b""
+            file.seek(0, os.SEEK_END)
+            file.write(prefix + encoded + newline)
         return True
-    except Exception:  # noqa: BLE001
+    except (OSError, ValueError):
         return False
 
 
@@ -2941,7 +3246,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <title>GIT_REAL - __ROOT_NAME__</title>
 <style>
 :root{
-  /* OPUS5 DESIGN — remapped by MEANING, not hue. Clean/safe burns signal-lime (verified),
+  /* Dashboard — remapped by MEANING, not hue. Clean/safe burns signal-lime (verified),
      needs-attention glows violet (inferred), unsafe is coral (live risk), inert is slate. */
   --void:#06070d; --cyan:#c9f24d; --green:#c9f24d; --electric:#c9f24d; --git:#8b6cff;
   --ice:#c9f24d; --amber:#8b6cff; --bad:#ff5f56; --bad-deep:#ff5f56; --grey:#5d6480;
@@ -3069,8 +3374,8 @@ button.warn{background:var(--warn);color:#1a1206;box-shadow:0 0 16px rgba(255,17
 .pill{font-family:var(--mono);font-size:10px;padding:2px 8px;border:1px solid var(--line);color:var(--ice);border-radius:20px}
 @media(max-width:820px){.scores,.cols,.cols3{grid-template-columns:1fr}}
 
-/* ===== OPUS5 DESIGN skin — appended override. Instrument behaviour untouched.
-   The aurora blobs and glass blur were the old identity; OPUS5 is a flat void field
+/* ===== Dashboard skin — appended override. Instrument behaviour untouched.
+   The aurora blobs and glass blur were the old identity; the current layout uses a flat background
    with hard edges and mono data. ===== */
 .aurora,.bgrid,.bscan{display:none!important}
 body{background:var(--void)!important;font-family:var(--mono)!important}
@@ -3650,16 +3955,26 @@ def load_registry_repo_paths(repos_file: str, *, relative_root: str | None = Non
     raise ValueError("repos file must contain repositories[] or repos[]")
 
 
-def discover_all_git(root: str, max_depth: int = 4) -> list[str]:
+def discover_all_git(root: str, max_depth: int = 4, errors: list | None = None) -> list[str]:
     """Bounded git discovery that keeps descending into nested repositories.
 
     This is a drift signal, not fleet authority. It records every `.git` found
-    up to max_depth instead of stopping at the first nested repository.
+    up to max_depth instead of stopping at the first nested repository. Given an
+    `errors` list, a folder below the root that cannot be read is recorded there
+    and the rest of the walk continues; without one, it fails the walk.
     """
     root = os.path.abspath(root)
     found, seen = [], set()
     base = root.rstrip(os.sep).count(os.sep)
     def walk_error(error):
+        below_root = os.path.abspath(error.filename or root) != root
+        # A directory removed mid-walk (temp or build output) held nothing left
+        # to discover. Any other error, or a missing root, still fails the read.
+        if isinstance(error, (FileNotFoundError, NotADirectoryError)) and below_root:
+            return
+        if errors is not None and below_root:
+            errors.append(str(error))
+            return
         raise error
 
     for dirpath, dirnames, filenames in os.walk(root, onerror=walk_error):
@@ -3668,7 +3983,8 @@ def discover_all_git(root: str, max_depth: int = 4) -> list[str]:
             dirnames[:] = []
             continue
         has_git = ".git" in dirnames or ".git" in filenames
-        dirnames[:] = [d for d in dirnames if d not in SKIP_WALK_DIRS]
+        # Folders past max_depth are never examined, so they are not opened either.
+        dirnames[:] = [] if depth >= max_depth else [d for d in dirnames if d not in SKIP_WALK_DIRS]
         if has_git:
             p = os.path.abspath(dirpath)
             if p not in seen:
@@ -3677,8 +3993,13 @@ def discover_all_git(root: str, max_depth: int = 4) -> list[str]:
     return found
 
 
-def registry_fleet_paths(root: str, registered: list[str], max_depth: int = 4) -> dict:
-    """Use registered paths as fleet authority and disk discovery as drift."""
+def registry_fleet_paths(root: str, registered: list[str], max_depth: int = 4,
+                         discover_drift: bool = True) -> dict:
+    """Use registered paths as fleet authority and disk discovery as drift.
+
+    A folder the drift sweep cannot read is listed in discovery_errors; the rest
+    of the sweep still runs. An unreadable fleet root still raises.
+    """
     present = []
     missing = []
     seen = set()
@@ -3691,7 +4012,9 @@ def registry_fleet_paths(root: str, registered: list[str], max_depth: int = 4) -
             present.append(path)
         else:
             missing.append(path)
-    disk = [os.path.abspath(p) for p in discover_all_git(root, max_depth=max_depth)]
+    discovery_errors = []
+    disk = ([os.path.abspath(p) for p in discover_all_git(root, max_depth=max_depth, errors=discovery_errors)]
+            if discover_drift else [])
     registered_set = set(present) | set(missing)
     unregistered = [p for p in disk if p not in registered_set]
     return {
@@ -3701,7 +4024,14 @@ def registry_fleet_paths(root: str, registered: list[str], max_depth: int = 4) -
         "disk": disk,
         "drift_missing": missing,
         "drift_unregistered": unregistered,
+        "discovery_errors": discovery_errors,
     }
+
+
+def drift_discovery_note(errors: list[str]) -> str:
+    """One read error naming what the drift sweep could not open."""
+    more = f" (+{len(errors) - 1} more unreadable folders)" if len(errors) > 1 else ""
+    return "Drift discovery incomplete: " + errors[0] + more
 
 
 def discover_repos(root: str, max_depth: int = 4, pinned=None) -> list[str]:
@@ -3709,7 +4039,7 @@ def discover_repos(root: str, max_depth: int = 4, pinned=None) -> list[str]:
 
     If `root` is itself a git repo, it is recorded AND discovery keeps descending
     to find nested/embedded repos - the workspace-of-repos case (a monorepo root
-    full of standalones, e.g. _MAIN). Nested repos are recorded but not descended
+    full of independent repositories). Nested repos are recorded but not descended
     into. Previously the walk halted at the first `.git`, so a repo-root returned
     only itself and every nested standalone was invisible.
     """
@@ -3718,8 +4048,8 @@ def discover_repos(root: str, max_depth: int = 4, pinned=None) -> list[str]:
 
     # <root>/.gitreal-fleet-ignore: a gitignore for the FLEET SCAN. One relative
     # path per line, '#' comments. A listed repo is invisible to discovery -- for
-    # local-only archives Dan never wants in the fleet picture. The parent repo's
-    # real .gitignore cannot be this signal: _MAIN gitignores every standalone.
+    # example, local archives. A parent can ignore all its nested repositories
+    # in .gitignore while still wanting to see them in the fleet.
     fleet_ignored = set()
     try:
         with open(os.path.join(root, ".gitreal-fleet-ignore"), encoding="utf-8") as fh:
@@ -3745,6 +4075,10 @@ def discover_repos(root: str, max_depth: int = 4, pinned=None) -> list[str]:
 
     base = root.rstrip(os.sep).count(os.sep)
     def walk_error(error):
+        # Same rule as discover_all_git: a vanished directory is not a read failure.
+        if (isinstance(error, (FileNotFoundError, NotADirectoryError))
+                and os.path.abspath(error.filename or root) != root):
+            return
         raise error
 
     for dirpath, dirnames, filenames in os.walk(root, onerror=walk_error):
@@ -3754,6 +4088,12 @@ def discover_repos(root: str, max_depth: int = 4, pinned=None) -> list[str]:
         depth = dirpath.rstrip(os.sep).count(os.sep) - base
         if depth > max_depth:
             dirnames[:] = []
+            continue
+        if depth >= max_depth:
+            # Folders past max_depth are never examined, so they are not opened either.
+            subdirs, dirnames[:] = dirnames[:], []
+            if ".git" in subdirs or ".git" in filenames:
+                add(dirpath)
             continue
         if ".git" in dirnames or ".git" in filenames:
             add(dirpath)
@@ -3786,6 +4126,11 @@ def repo_summary(path: str, config: dict) -> dict:
         "safe_delete": sc.get("safe_delete"), "safe_delete_label": sc.get("safe_delete_label"),
         "safe_delete_band": sc.get("safe_delete_band"),
         "read_complete": read_complete,
+        "read_errors": read_errors,
+        "refs_fingerprint": state.get("refs_fingerprint"),
+        "head_oid": st.get("oid"),
+        "refs": state.get("refs", {}),
+        "upstream": st.get("upstream"),
         "error": "; ".join(read_errors) if not read_complete and read_errors else None,
         "dirty_files": None if not read_complete else len(state.get("files", [])),
         "side_branches": len(state.get("side_branches", [])) if read_complete else None,
@@ -3851,6 +4196,32 @@ def _hook_verdict(path: str) -> dict:
     }
 
 
+def _invalidate_fleet_row(row, reason):
+    row = dict(row)
+    row.update(read_complete=False, error="; ".join(dict.fromkeys(filter(None, (row.get("error"), reason)))),
+               read_errors=list(dict.fromkeys([*(row.get("read_errors") or []), reason])))
+    for key in ("safe_commit", "safe_delete", "safe_commit_label", "safe_delete_label",
+                "safe_commit_band", "safe_delete_band", "dirty_files", "side_branches", "unpushed",
+                "ahead", "behind", "stashes", "worktrees", "extra_worktree_count", "hidden_path_count",
+                "main_equals_origin_main"):
+        row[key] = None
+    row["actions"] = {k: dict(v, safe=False, decision="BLOCK", reasons=[reason])
+                      if isinstance(v, dict) else v for k, v in (row.get("actions") or {}).items()}
+    closeout = dict(row.get("closeout") or {})
+    closeout.update(status="unknown", local_state_complete=False, remaining=[reason])
+    for key in list(closeout):
+        if key.endswith("_count"):
+            closeout[key] = None
+    row["closeout"] = closeout
+    row["object_storage"] = dict(row.get("object_storage") or {}, complete=False,
+                                maintenance_required=None, errors=[reason])
+    row["hooks"] = dict(row.get("hooks") or {}, read_complete=False, pre_commit=None,
+                       pre_push=None, read_errors=[reason])
+    row["stash_summary"] = dict(row.get("stash_summary") or {}, inspection_complete=False,
+                               unmerged=None, unknown=None)
+    return row
+
+
 def _repo_is_verified_clean(r: dict) -> bool:
     """Failed or incomplete Git reads are not clean repositories."""
     if r.get("error") or r.get("hidden_path_count"):
@@ -3883,28 +4254,31 @@ def build_fleet_state(
     config: dict,
     workers: int = 8,
     registry_paths: list[str] | None = None,
+    summary_reader=None,
+    precomputed=None,
 ) -> dict:
     import concurrent.futures
     if not os.path.isdir(root):
         return _fleet_failure_state(root, "Fleet root is not a readable directory")
     repo_paths = list(dict.fromkeys(os.path.abspath(p) for p in repo_paths))
-    repos = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
-        futs = {ex.submit(repo_summary, p, config): p for p in repo_paths}
-        for f in concurrent.futures.as_completed(futs):
-            try:
-                repos.append(f.result())
-            except Exception as e:  # noqa: BLE001
-                repos.append({
-                    "name": os.path.basename(str(futs[f]).rstrip("/")) or str(futs[f]),
-                    "path": futs[f],
-                    "is_repo": None,
-                    "error": str(e),
-                    "read_complete": False,
-                    "dirty_files": None,
-                    "safe_delete": None,
-                    "safe_commit": None,
-                })
+    repos = [dict(r) for r in precomputed] if precomputed is not None else []
+    if precomputed is None:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+            futs = {ex.submit(summary_reader or repo_summary, p, config): p for p in repo_paths}
+            for f in concurrent.futures.as_completed(futs):
+                try:
+                    repos.append(f.result())
+                except Exception as e:  # noqa: BLE001
+                    repos.append({
+                        "name": os.path.basename(str(futs[f]).rstrip("/")) or str(futs[f]),
+                        "path": futs[f],
+                        "is_repo": None,
+                        "error": str(e),
+                        "read_complete": False,
+                        "dirty_files": None,
+                        "safe_delete": None,
+                        "safe_commit": None,
+                    })
 
     def rank(r):
         sd = r.get("safe_delete")
@@ -3933,7 +4307,7 @@ def build_fleet_state(
         r["remote_owner"] = o
         path_abs = os.path.abspath(r.get("path") or "")
         if path_abs in registered:
-            # Workshop governance follows the repository registry, not GitHub org.
+            # The selected registry takes precedence over inferred organization.
             r["external"] = False
             r["governed_by_registry"] = True
         else:
@@ -3966,9 +4340,19 @@ def build_fleet_state(
             1 for r in own if (r.get("stash_summary") or {}).get("unmerged")),
         "embedded_repos": sum(1 for r in own if r.get("embedded")),
         "heavy_repos": sum(1 for r in own if (r.get("push_weight") or {}).get("heavy")),
+        "cache_probe_outcomes": {
+            "complete": sum(1 for r in own if r.get("cache_probe_outcome") == "complete"),
+            "oversized_cooldown": sum(1 for r in own if r.get("cache_probe_outcome") == "oversized_cooldown"),
+            "unsupported_input": sum(1 for r in own if r.get("cache_probe_outcome") == "unsupported_input"),
+            "other": sum(1 for r in own if r.get("cache_probe_outcome") not in (None, "complete", "oversized_cooldown", "unsupported_input")),
+            "validated_hits": sum(1 for r in own if r.get("cache_reuse") == "validated_hit"),
+            "full_reads": sum(1 for r in own if r.get("cache_reuse") == "full_read"),
+        },
     }
     return {
         "version": VERSION, "mode": "fleet",
+        "engine_source_sha256": globals().get("ENGINE_SOURCE_SHA256"),
+        "runtime_pid": os.getpid(),
         "schema_version": SCHEMA_VERSION,
         "read_complete": bool(repos) and os.path.isdir(root) and all(r.get("read_complete") is True and not r.get("error") for r in repos),
         "read_errors": (["No readable repositories selected"] if not repos else
@@ -3986,7 +4370,7 @@ FLEET_HTML = r"""<!DOCTYPE html>
 <title>GIT_REAL · FLEET</title>
 <style>
 :root{
-  /* OPUS5 DESIGN — remapped by MEANING, not hue. */
+  /* Dashboard — remapped by MEANING, not hue. */
   --void:#06070d; --cyan:#c9f24d; --green:#c9f24d; --electric:#c9f24d; --git:#8b6cff;
   --ice:#c9f24d; --amber:#8b6cff; --bad:#ff5f56; --bad-deep:#ff5f56; --grey:#5d6480;
   --ink:#eef0f6; --muted:#8b90a6;
@@ -4083,9 +4467,9 @@ header{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-bottom:16p
 .subhdr{font-family:var(--mono);font-size:11px;color:var(--ice);text-transform:uppercase;letter-spacing:.08em;margin:14px 0 4px}
 @media(max-width:640px){.totals{grid-template-columns:repeat(3,1fr)}.grid{grid-template-columns:1fr}}
 
-/* ===== OPUS5 DESIGN skin — appended override. Instrument behaviour untouched.
+/* ===== Dashboard skin — appended override. Instrument behaviour untouched.
    Aurora blobs, the blue drift grid and the scanline wash were the old identity.
-   OPUS5 is a flat void field, hard edges, mono data, grotesk headings. ===== */
+   the current layout uses a flat background, hard edges, mono data, grotesk headings. ===== */
 .aurora,.bgrid,.bscan{display:none!important}
 body{background:var(--void)!important;font-family:var(--mono)!important}
 .panel,.card,.tcard,.repo,.wrap>section{
@@ -4123,7 +4507,7 @@ button.warn{background:var(--infer)!important;color:#0a0c05!important;box-shadow
   <div class="totals" id="totals"></div>
   <div class="grid" id="grid"></div>
   <div class="foot">
-    <span class="live"><span id="health">saved snapshot</span> · updated <span id="updated"></span></span>
+    <span class="live"><span id="health">saved snapshot</span> · assembled <span id="updated"></span> · <span id="age">age unknown</span></span>
     <span id="rootp"></span>
   </div>
 </div>
@@ -4133,24 +4517,68 @@ const EMBEDDED=__STATE_JSON__;const PORT=__PORT__;let STATE=EMBEDDED;let LIVE=fa
 function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
 function bc(b){return b==='GO'?'go':b==='CAUTION'?'caution':'stop';}
 function tcard(n,l,cls){return `<div class="tcard ${cls||''}"><div class="n">${n}</div><div class="l">${l}</div></div>`;}
+function ageLabel(value){const at=Date.parse(value||''),delta=Date.now()-at;return Number.isFinite(at)&&delta>=-1000?`${Math.max(0,Math.floor(delta/1000))}s ago`:'unknown';}
+function updateAge(){const s=STATE;document.getElementById('age').textContent=`oldest full read ${ageLabel(s.oldest_full_read_at)} · oldest check ${ageLabel(s.oldest_check_at)}`;}
+function overdue(r){const t=Date.parse(r.last_checked_at||''),delta=Date.now()-t;return !Number.isFinite(t)||delta>__INTERVAL__*1000||delta < -1000;}
+const renderedHtml=new WeakMap();
+function setHtml(element,value){if(renderedHtml.get(element)!==value){element.innerHTML=value;renderedHtml.set(element,value);}}
+let repoViews=new Map();
+function setRepos(element,repos,cards){
+ renderedHtml.delete(element);
+ const next=new Map();
+ cards.forEach((html,i)=>{
+   const key=repos[i].path||String(i),previous=repoViews.get(key);
+   let view=previous;
+   if(!view||view.html!==html){
+     const template=document.createElement('template');template.innerHTML=html;
+     view={html,node:template.content.firstElementChild};
+     if(previous&&previous.node.parentNode===element)element.replaceChild(view.node,previous.node);
+   }
+   next.set(key,view);
+   if(element.children[i]!==view.node)element.insertBefore(view.node,element.children[i]||null);
+ });
+ const retained=new Set([...next.values()].map(view=>view.node));
+ for(const child of [...element.children])if(!retained.has(child))element.removeChild(child);
+ repoViews=next;
+}
+let overdueView='';
+function tick(){const next=(STATE.repos||[]).map(overdue).join(',');if(next!==overdueView)render();else updateAge();tickDetail();}
 function render(){
- const s=STATE,t=s.totals||{};
- document.getElementById('health').textContent=(LIVE?'live':'saved snapshot · live refresh unavailable')+(s.read_complete===true?' · selected inventory complete':' · incomplete: '+((s.read_errors||[]).join('; ')||'inventory unknown'));
- document.getElementById('totals').innerHTML=
+ const s=STATE,all=s.repos||[];let t=s.totals||{};
+ const hasOverdue=all.some(overdue);
+ const subset=(t.unknown_repos||hasOverdue)?'known ':'';
+ if(hasOverdue){const known=all.filter(r=>!overdue(r)&&r.read_complete===true&&!r.error);
+   t={...t,dirty_repos:known.filter(r=>r.dirty_files).length,unknown_repos:all.length-known.length,
+      total_dirty_files:known.reduce((n,r)=>n+(r.dirty_files||0),0),total_side_branches:known.reduce((n,r)=>n+(r.side_branches||0),0),
+      total_unpushed:null,total_stashes:known.reduce((n,r)=>n+(r.stashes||0),0),
+      embedded_repos:known.filter(r=>r.embedded).length,heavy_repos:known.filter(r=>(r.push_weight||{}).heavy).length,
+      external_repos:known.filter(r=>r.external).length};}
+ const health=[LIVE?'live':'saved snapshot · live refresh unavailable'];
+ if(hasOverdue)health.push('repository checks overdue');
+ if((s.read_errors||[]).length)health.push('incomplete: '+s.read_errors.join('; '));
+ else if(s.read_complete!==true)health.push('incomplete: inventory unknown');
+ else if(!hasOverdue)health.push('selected inventory complete');
+ document.getElementById('health').textContent=health.join(' · ');
+ overdueView=all.map(overdue).join(',');
+ setHtml(document.getElementById('totals'),
    tcard(t.repos||0,'repos')+
    tcard(t.dirty_repos||0,'dirty repos',(t.dirty_repos||t.unknown_repos||s.read_complete!==true?'':'good'))+
-   tcard(t.total_dirty_files||0,'dirty files')+
-   tcard(t.total_side_branches||0,'side branches')+
+   tcard(t.total_dirty_files||0,subset+'dirty files')+
+   tcard(t.total_side_branches||0,subset+'side branches')+
    tcard(t.total_unpushed==null?'?':t.total_unpushed,'unpushed')+
    tcard(t.unknown_repos||0,'unknown repos',(t.unknown_repos?'alert':''))+
-   tcard(t.total_stashes||0,'stashes',(t.repos_with_unmerged_stashes?'alert':''))+
+   tcard(t.total_stashes||0,subset+'stashes',(t.repos_with_unmerged_stashes?'alert':''))+
    tcard(t.embedded_repos||0,'embedded',(t.embedded_repos?'alert':''))+
    tcard(t.heavy_repos||0,'heavy repos')+
-   tcard(t.external_repos||0,'external');
+   tcard(t.external_repos||0,'external'));
  const g=document.getElementById('grid');const repos=s.repos||[];
- if(!repos.length){g.innerHTML='<div class="empty">No git repos found under this root.</div>';}
- else g.innerHTML=repos.map((r,i)=>{
-   if(r.error||r.read_complete!==true)return `<div class="repo clip"><div class="rtop"><span class="rname">${esc(r.name)}</span></div><div class="chip">error: ${esc(r.error||'Repository inventory incomplete')}</div></div>`;
+ if(!repos.length){repoViews=new Map();setHtml(g,'<div class="empty">No git repos found under this root.</div>');}
+ else setRepos(g,repos,repos.map((r,i)=>{
+   if(r.error||r.read_complete!==true||overdue(r)){
+     const errors=[r.error,...(r.read_errors||[]),overdue(r)?'Repository check overdue; current state unknown':''].filter(Boolean);
+     const diagnostic=[...new Set(errors)].join('; ')||'Repository inventory incomplete';
+     return `<div class="repo clip" onclick="openRepo(${i})"><div class="rtop"><span class="rname">${esc(r.name)}</span>${r.branch?`<span class="rbranch">last observed branch: ${esc(r.branch)}</span>`:''}</div><div class="chips"><span class="chip">Safety unknown · BLOCK</span><span class="chip">${esc(diagnostic)}</span><span class="chip">open fresh diagnostics</span></div></div>`;
+   }
    const cls=(r.dirty_files||r.hidden_path_count)?'dirty':'clean';
    let chips='';
    if(r.dirty_files)chips+=`<span class="chip dirty">${r.dirty_files} dirty</span>`;
@@ -4172,36 +4600,63 @@ function render(){
        <div class="sc"><div class="v ${bc(r.safe_delete_band)}">${r.safe_delete==null?'-':r.safe_delete}</div><div class="k">discard</div></div>
      </div>
      <div class="chips">${chips}</div></div>`;
- }).join('');
+ }));
  document.getElementById('updated').textContent=s.generated_at_human||'';
  document.getElementById('rootp').textContent=s.root||'';
+ updateAge();
  document.title=`GIT_REAL FLEET · ${t.repos||0} repos`;
 }
 async function refresh(){try{const r=await fetch(`http://127.0.0.1:${PORT}/api/fleet`,{cache:'no-store'});if(!r.ok)throw Error('refresh failed');const next=await r.json();if(!next||next.schema_version!==2||!Array.isArray(next.repos)||typeof next.read_complete!=='boolean')throw Error('invalid fleet response');STATE=next;LIVE=true;}catch(e){LIVE=false;}render();}
-async function openRepo(i){
- const r=(STATE.repos||[])[i];if(!r)return;
+let DETAIL=null,detailRequest=0;
+function detailExpired(){return DETAIL&&DETAIL.status==='complete'&&(Date.now()-DETAIL.observedAt>__INTERVAL__*1000||Date.now()-DETAIL.observedAt < -1000);}
+function updateDetailAge(){if(DETAIL){const at=DETAIL.observedAt==null?DETAIL.startedAt:DETAIL.observedAt;const age=document.getElementById('detail-age');if(age)age.textContent=ageLabel(new Date(at).toISOString());}}
+function tickDetail(){if(!DETAIL)return;if(DETAIL.status==='complete'&&detailExpired()!==DETAIL.renderedExpired)renderDetail();else updateDetailAge();}
+function renderDetail(){
+ const d=DETAIL;if(!d)return;
+ const r=d.repo,st=d.state||{},expired=detailExpired();d.renderedExpired=expired;
+ const observed=d.observedAt==null?d.startedAt:d.observedAt;
+ const heading=`<span class="closex" onclick="closeModal()">&times;</span><h2>${esc(st.root_name||r.name)}</h2><div class="mpath">${esc(st.root||r.path)}</div><div class="mpath">Observation began ${esc(new Date(observed).toISOString())} · age <span id="detail-age">${ageLabel(new Date(observed).toISOString())}</span></div>`;
+ const retry=`<button type="button" onclick="retryDetail()"${d.status==='loading'?' disabled':''}>Retry fresh inspection</button>`;
  const sheet=document.getElementById('sheet');
- sheet.innerHTML=`<span class="closex" onclick="closeModal()">&times;</span><h2>${esc(r.name)}</h2><div class="mpath">${esc(r.path)}</div><div class="empty">loading…</div>`;
- document.getElementById('modal').classList.add('open');
- let st=null;
- try{const resp=await fetch(`http://127.0.0.1:${PORT}/api/repo?path=`+encodeURIComponent(r.path));if(resp.ok)st=await resp.json();}catch(e){}
- if(!st){sheet.querySelector('.empty').textContent='Detail needs the live server (open via the URL, not the file).';return;}
- if(st.read_complete!==true||(st.read_errors||[]).length){sheet.innerHTML=`<span class="closex" onclick="closeModal()">&times;</span><h2>${esc(st.root_name||r.name)}</h2><div class="mpath">${esc(st.root||r.path)}</div><div class="empty">Inspection incomplete: ${esc((st.read_errors||[]).join('; ')||st.error||'inventory unknown')}</div>`;return;}
+ if(d.status==='loading'){sheet.innerHTML=heading+'<div class="empty">Inspection loading…</div>'+retry;return;}
+ if(d.status==='error'){sheet.innerHTML=heading+`<div class="empty">Inspection failed: ${esc(d.error)}</div>`+retry;return;}
+ const errors=[...new Set([...(st.read_errors||[]),st.error].filter(Boolean))].join('; ');
+ const complete=st.read_complete===true&&!errors;
+ const current=complete&&!expired;
+ const health=expired?'Observation overdue; current safety unknown · BLOCK':complete?'Inspection complete':'Inspection incomplete: '+(errors||'inventory unknown');
  const sc=st.scores||{};
  const reasons=(arr)=>`<ul class="reasons">${(arr||[]).map(x=>`<li>${esc(x)}</li>`).join('')||'<li>-</li>'}</ul>`;
  const fl=(st.files||[]).map(f=>{const cm={staged:'b-staged',modified:'b-dirty',new:'b-new',junk:'b-junk',conflict:'b-conflict'}[f.category]||'b-dirty';
    const nm={staged:'STAGED',modified:'DIRTY',new:'NEW',junk:'JUNK',conflict:'CONFLICT'}[f.category]||'DIRTY';
    return `<li><span class="badge ${cm}">${nm}</span><span class="fpath">${esc(f.path)}</span></li>`;}).join('');
- sheet.innerHTML=`<span class="closex" onclick="closeModal()">&times;</span><h2>${esc(st.root_name)}</h2><div class="mpath">${esc(st.root)}</div>
-   <div class="scorebar"><div class="sc"><div class="v ${bc(sc.safe_commit_band)}">${sc.safe_commit}</div><div class="k">${esc(sc.safe_commit_label||'')}</div></div>
-   <div class="sc"><div class="v ${bc(sc.safe_delete_band)}">${sc.safe_delete}</div><div class="k">${esc(sc.safe_delete_label||'')}</div></div></div>
-   <div class="subhdr">why - safe to commit</div>${reasons(sc.safe_commit_reasons)}
-   <div class="subhdr">why - safe to discard</div>${reasons(sc.safe_delete_reasons)}
-   <div class="subhdr">working tree (${(st.files||[]).length})</div><ul class="flist">${fl||'<li class="fpath">clean</li>'}</ul>`;
+ sheet.innerHTML=heading+`<div class="mpath">${esc(health)}</div>`+retry+
+   (errors&&expired?`<div class="mpath">Inspection incomplete: ${esc(errors)}</div>`:'')+
+   `<div class="scorebar"><div class="sc"><div class="v ${current?bc(sc.safe_commit_band):'stop'}">${current?esc(sc.safe_commit==null?'-':sc.safe_commit):'?'}</div><div class="k">${current?esc(sc.safe_commit_label||'commit'):'current commit safety unknown · BLOCK'}</div></div>
+   <div class="sc"><div class="v ${current?bc(sc.safe_delete_band):'stop'}">${current?esc(sc.safe_delete==null?'-':sc.safe_delete):'?'}</div><div class="k">${current?esc(sc.safe_delete_label||'discard'):'current discard safety unknown · BLOCK'}</div></div></div>
+   <div class="subhdr">last observed — why safe to commit</div>${reasons(sc.safe_commit_reasons)}
+   <div class="subhdr">last observed — why safe to discard</div>${reasons(sc.safe_delete_reasons)}
+   <div class="subhdr">last observed working tree (${(st.files||[]).length})</div><ul class="flist">${fl||'<li class="fpath">'+(complete?'clean':'inventory unknown')+'</li>'}</ul>`;
 }
-function closeModal(){document.getElementById('modal').classList.remove('open');}
+async function inspectRepo(r){
+ const request=++detailRequest,startedAt=Date.now();
+ DETAIL={repo:r,startedAt,observedAt:null,status:'loading',state:null,error:null};
+ document.getElementById('modal').classList.add('open');renderDetail();
+ try{
+   const resp=await fetch(`http://127.0.0.1:${PORT}/api/repo?path=`+encodeURIComponent(r.path),{cache:'no-store'});
+   if(!resp.ok)throw Error('detail response unavailable');
+   const st=await resp.json();
+   if(!st||typeof st.read_complete!=='boolean')throw Error('invalid detail response');
+   if(request!==detailRequest)return;
+   const generated=Date.parse(st.generated_at||'');
+   DETAIL={...DETAIL,state:st,status:'complete',observedAt:Number.isFinite(generated)?Math.min(startedAt,generated):startedAt};
+ }catch(e){if(request!==detailRequest)return;DETAIL={...DETAIL,status:'error',error:e.message||'live server unavailable'};}
+ renderDetail();
+}
+async function openRepo(i){const r=(STATE.repos||[])[i];if(r)await inspectRepo(r);}
+async function retryDetail(){if(DETAIL&&DETAIL.status!=='loading')await inspectRepo(DETAIL.repo);}
+function closeModal(){++detailRequest;DETAIL=null;document.getElementById('modal').classList.remove('open');}
 document.getElementById('modal').addEventListener('click',e=>{if(e.target.id==='modal')closeModal();});
-render();setInterval(refresh,Math.max(2000,__INTERVAL__*1000));refresh();
+render();setInterval(tick,1000);setInterval(refresh,Math.max(1000,Math.min(5000,__INTERVAL__*1000/6)));refresh();
 </script></body></html>"""
 
 
@@ -4214,14 +4669,1060 @@ def render_fleet_html(state: dict, port: int, interval: float) -> str:
                   lambda match: values[match.group(0)], FLEET_HTML)
 
 
+# Insert at module scope before FleetSummaryCache (and before the __main__ guard).
+# The CLI alone should construct this reader. Libraries/tests keep their normal
+# synchronous route unless a reader is explicitly supplied.
+
+# Insert at module scope before FleetSummaryCache and the __main__ guard.
+# Construct this reader only in the fleet CLI factory.
+_FLEET_PROCESS_STOPPING = False
+_FLEET_PROCESS_IN_TASK = False
+_FLEET_PROCESS_CHILDREN = {}
+_FLEET_PROCESS_REGISTRY = None
+_FLEET_PROCESS_IDENTITY = None
+_FLEET_SUBREAPER_LOCK = threading.Lock()
+_FLEET_SUBREAPER_STATE = {"users": 0, "previous": False, "libc": None}
+
+
+class _FleetProcessStopping(BaseException):
+    pass
+
+
+class _FleetProcessRegistry:
+    """Small synchronous pipe records, without a crash-sensitive shared lock.
+
+    On POSIX each framed record is below PIPE_BUF and is one atomic write.
+    This avoids Queue feeder loss and a killed writer stranding a queue lock.
+    """
+
+    def __init__(self, context):
+        self._reader, self._writer = context.Pipe(duplex=False)
+
+    def put(self, event):
+        payload = json.dumps(event, separators=(",", ":")).encode("ascii")
+        if len(payload) > 1024:
+            raise RuntimeError("Fleet process ownership record is oversized")
+        # Connection.send_bytes combines its four-byte header and this small
+        # body into one write. Records stay below Linux's atomic pipe limit.
+        self._writer.send_bytes(payload)
+
+    def get(self):
+        return json.loads(self._reader.recv_bytes(2048))
+
+    def close(self):
+        self._reader.close()
+        self._writer.close()
+
+
+def _fleet_process_identity(pid):
+    """Linux start ticks, process group and session; None after disappearance."""
+    if not sys.platform.startswith("linux"):
+        try:
+            return None, os.getpgid(pid), os.getsid(pid)
+        except (OSError, AttributeError):
+            return None
+    try:
+        with open("/proc/%s/stat" % pid, encoding="ascii") as fh:
+            fields = fh.read().rsplit(")", 1)[1].split()
+        return int(fields[19]), int(fields[2]), int(fields[3])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _fleet_subreaper(acquire):
+    """Adopt crashed workers' Git children; never wait for unrecorded PIDs."""
+    if not sys.platform.startswith("linux"):
+        return False
+    import ctypes
+    with _FLEET_SUBREAPER_LOCK:
+        state = _FLEET_SUBREAPER_STATE
+        if acquire:
+            if not state["users"]:
+                libc = ctypes.CDLL(None, use_errno=True)
+                prior = ctypes.c_int()
+                if libc.prctl(37, ctypes.byref(prior), 0, 0, 0) != 0:
+                    return False
+                if not prior.value and libc.prctl(36, 1, 0, 0, 0) != 0:
+                    return False
+                state.update(previous=bool(prior.value), libc=libc)
+            state["users"] += 1
+        elif state["users"]:
+            state["users"] -= 1
+            if not state["users"] and not state["previous"]:
+                state["libc"].prctl(36, 0, 0, 0, 0)
+        return True
+
+
+def _fleet_process_initialize(registry, token):
+    """Record a dedicated owned session before accepting any work."""
+    import signal
+    global _FLEET_PROCESS_STOPPING, _FLEET_PROCESS_IN_TASK
+    global _FLEET_PROCESS_REGISTRY, _FLEET_PROCESS_IDENTITY
+    _FLEET_PROCESS_STOPPING = _FLEET_PROCESS_IN_TASK = False
+    _FLEET_PROCESS_REGISTRY = registry
+    if os.name == "posix":
+        os.setsid()
+    pid = os.getpid()
+    observed = _fleet_process_identity(pid)
+    if os.name == "posix" and (observed is None or observed[1:] != (pid, pid)):
+        raise RuntimeError("Fleet worker session identity cannot be established")
+    _FLEET_PROCESS_IDENTITY = token, pid, observed[0] if observed else None
+
+    def stopping(signum, frame):
+        global _FLEET_PROCESS_STOPPING
+        already_stopping = _FLEET_PROCESS_STOPPING
+        _FLEET_PROCESS_STOPPING = True
+        _FLEET_READ_LOCAL.deadline = float("-inf")
+        if already_stopping or not _FLEET_PROCESS_IN_TASK:
+            os._exit(0)
+        # Unlike RuntimeError, this bypasses ordinary inventory error handling.
+        # subprocess.run catches BaseException to kill/wait its current child;
+        # the task's finally then exits instead of returning to the pool queue.
+        raise _FleetProcessStopping()
+
+    signal.signal(signal.SIGTERM, stopping)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    registry.put(("worker", token, pid, _FLEET_PROCESS_IDENTITY[2], pid, observed))
+    original_popen = subprocess.Popen
+
+    class OwnedPopen(original_popen):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            _FLEET_PROCESS_CHILDREN[self.pid] = self
+            child = _fleet_process_identity(self.pid)
+            if os.name == "posix" and (child is None or child[1:] != (pid, pid)):
+                self.kill()
+                self.wait()
+                _FLEET_PROCESS_CHILDREN.pop(self.pid, None)
+                raise RuntimeError("Fleet child session identity cannot be established")
+            # Registry writes synchronously, without a feeder thread.
+            # The parent therefore retains a child identity if this worker
+            # crashes after the Git command has actually started.
+            registry.put(("child", token, pid, _FLEET_PROCESS_IDENTITY[2], self.pid, child))
+
+        def __exit__(self, *args):
+            try:
+                return super().__exit__(*args)
+            finally:
+                if self.returncode is not None:
+                    _FLEET_PROCESS_CHILDREN.pop(self.pid, None)
+
+    subprocess.Popen = OwnedPopen
+
+
+def _fleet_process_cleanup_children():
+    children = list(_FLEET_PROCESS_CHILDREN.values())
+    for child in children:
+        if child.poll() is None:
+            try:
+                child.kill()
+            except ProcessLookupError:
+                pass
+    until = time.monotonic() + 0.25
+    for child in children:
+        try:
+            child.wait(timeout=max(0.0, until - time.monotonic()))
+        except (subprocess.TimeoutExpired, ChildProcessError):
+            pass
+
+
+def _fleet_process_unknown(kind, path, reason):
+    actions = {name: {"safe": False, "decision": "BLOCK", "reasons": [reason]}
+               for name in ("commit_index", "discard_tracked", "clean_untracked",
+                            "clean_ignored", "maintain_objects", *REF_ACTIONS)}
+    row = {"path": path, "name": os.path.basename(path.rstrip(os.sep)) or path,
+           "root": path, "root_name": os.path.basename(path.rstrip(os.sep)) or path,
+           "schema_version": SCHEMA_VERSION, "is_repo": None,
+           "read_complete": False, "read_errors": [reason], "error": reason,
+           "actions": actions, "scores": {}, "dirty_files": None,
+           "closeout": {"local_state_complete": False, "status": "unknown", "remaining": [reason]},
+           "object_storage": {"complete": False, "maintenance_required": None, "errors": [reason]}}
+    return _invalidate_fleet_row(row, reason) if kind == "summary" else row
+
+
+def _fleet_process_task(kind, path, config, budget, expected_source_sha):
+    """Use imported engine identity; worker budget excludes queue/spawn delay."""
+    import copy
+    import math
+    global _FLEET_PROCESS_IN_TASK
+    started_clock = time.monotonic()
+    started_at = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+    prior_deadline = getattr(_FLEET_READ_LOCAL, "deadline", None)
+    try:
+        _FLEET_PROCESS_IN_TASK = True
+        if _FLEET_PROCESS_STOPPING:
+            raise _FleetProcessStopping()
+        if ENGINE_SOURCE_SHA256 != expected_source_sha:
+            raise RuntimeError("Fleet worker source differs from the loaded engine; restart the reader")
+        if kind not in ("summary", "detail"):
+            raise ValueError("Unknown fleet process read kind")
+        budget = float(budget)
+        if not math.isfinite(budget) or budget <= 0:
+            raise ValueError("Fleet observation budget must be finite and positive")
+        _FLEET_READ_LOCAL.deadline = started_clock + budget
+        job_config = copy.deepcopy(config)
+        result = (repo_summary(path, job_config) if kind == "summary"
+                  else build_state(GitRepo(path), job_config))
+        if time.monotonic() - started_clock > budget:
+            raise TimeoutError("Fleet observation work budget exceeded")
+        if not isinstance(result, dict):
+            raise RuntimeError("Fleet worker returned an invalid observation")
+    except Exception as exc:
+        result = _fleet_process_unknown(kind, path, str(exc) or type(exc).__name__)
+    finally:
+        if _FLEET_PROCESS_STOPPING:
+            try:
+                _fleet_process_cleanup_children()
+            finally:
+                os._exit(0)
+        _FLEET_PROCESS_IN_TASK = False
+        if prior_deadline is None:
+            if hasattr(_FLEET_READ_LOCAL, "deadline"):
+                del _FLEET_READ_LOCAL.deadline
+        else:
+            _FLEET_READ_LOCAL.deadline = prior_deadline
+    completed_clock = time.monotonic()
+    return {"row": result, "read_started_at": started_at,
+            "read_completed_at": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+            "started_monotonic": started_clock,
+            "read_duration_seconds": max(0.0, completed_clock - started_clock),
+            "worker_pid": os.getpid(), "engine_source_sha256": ENGINE_SOURCE_SHA256}
+
+
+class FleetProcessReader:
+    """Spawn pools: 8 summary workers and 2 independent HTTP-detail workers.
+
+    Work budgets are cooperative and begin inside a worker. Queue/result waits
+    have no hard deadline: an uninterruptible filesystem syscall may outlast a
+    budget. close() separately escalates only recorded owned processes within a
+    bounded wait. Linux subreaping lets it also reap Git after a worker crash.
+    """
+
+    def __init__(self):
+        import multiprocessing
+        self._lock = threading.Lock()
+        self._registry_lock = threading.Lock()
+        self._closed = False
+        self._futures = set()
+        self._expected_source_sha = ENGINE_SOURCE_SHA256
+        self._context = multiprocessing.get_context("spawn")
+        self._registry = _FleetProcessRegistry(self._context)
+        self._tokens = {}
+        self._owned = {}
+        self._retired = []
+        self._next_ownership_prune = 0.0
+        self._subreaper_acquired = _fleet_subreaper(True)
+        if sys.platform.startswith("linux") and not self._subreaper_acquired:
+            self._registry.close()
+            raise RuntimeError("Fleet process cleanup requires Linux child-subreaper support")
+        self._summary_pool = self._make_pool("summary")
+        self._detail_pool = self._make_pool("detail")
+
+    def _make_pool(self, kind):
+        import concurrent.futures
+        token = os.urandom(16).hex()
+        pool = concurrent.futures.ProcessPoolExecutor(
+            max_workers=8 if kind == "summary" else 2,
+            mp_context=self._context, initializer=_fleet_process_initialize,
+            initargs=(self._registry, token))
+        self._tokens[pool] = token
+        self._owned[token] = {}
+        return pool
+
+    def _drain_registry(self):
+        # Bound bookkeeping per pass; each worker publishes before run() can
+        # continue, and callers drain while waiting as well as during shutdown.
+        with self._registry_lock:
+            for _ in range(512):
+                try:
+                    if not self._registry._reader.poll():
+                        break
+                    kind, token, worker, worker_start, pid, observed = self._registry.get()
+                except (OSError, ValueError, EOFError):
+                    break
+                observed = tuple(observed) if observed is not None else None
+                if observed is None or observed[1:] != (worker, worker):
+                    continue
+                with self._lock:
+                    owners = self._owned.get(token)
+                    if owners is None:
+                        continue
+                    if kind == "worker" and pid == worker and observed[0] == worker_start:
+                        owners.setdefault(worker, {"start": worker_start, "members": {}})
+                    owner = owners.get(worker)
+                    if owner is not None and owner["start"] == worker_start:
+                        owner["members"][pid] = observed[0]
+            # Retain live/crashed-child anchors, not every already-reaped Git
+            # PID over a reader's multi-day lifetime. Leaders remain recorded.
+            now = time.monotonic()
+            if now >= self._next_ownership_prune:
+                self._next_ownership_prune = now + 1.0
+                with self._lock:
+                    for owners in self._owned.values():
+                        for group, owner in owners.items():
+                            for pid, start in list(owner["members"].items()):
+                                if pid != group and _fleet_process_identity(pid) != (start, group, group):
+                                    owner["members"].pop(pid, None)
+
+    @staticmethod
+    def _not_started(kind, path, reason):
+        return {"row": _fleet_process_unknown(kind, path, reason),
+                "read_started_at": None, "read_completed_at": None,
+                "started_monotonic": None, "read_duration_seconds": None,
+                "worker_pid": None, "engine_source_sha256": None}
+
+    def _replace_broken(self, kind, pool):
+        # One replacement per failed generation. The failed read stays unknown;
+        # a later scan can recover without restarting the entire observer.
+        with self._lock:
+            attribute = "_summary_pool" if kind == "summary" else "_detail_pool"
+            if self._closed:
+                return False
+            if getattr(self, attribute) is not pool:
+                return True
+            self._retired.append(pool)
+            setattr(self, attribute, self._make_pool(kind))
+        self._shutdown_pools([pool])
+        return True
+
+    def _request(self, kind, path, config, budget):
+        import concurrent.futures
+        import concurrent.futures.process
+        import copy
+        path = os.path.abspath(path)
+        future = pool = None
+        try:
+            job_config = copy.deepcopy(config)
+            with self._lock:
+                if self._closed:
+                    return self._not_started(kind, path, "Fleet process reader is closed")
+                pool = self._summary_pool if kind == "summary" else self._detail_pool
+                future = pool.submit(_fleet_process_task, kind, path, job_config,
+                                     budget, self._expected_source_sha)
+                self._futures.add(future)
+            while True:
+                self._drain_registry()
+                try:
+                    return future.result(timeout=0.1)
+                except concurrent.futures.TimeoutError:
+                    with self._lock:
+                        if self._closed:
+                            return self._not_started(kind, path, "Fleet process reader is stopping")
+        except concurrent.futures.process.BrokenProcessPool as exc:
+            replaced = pool is not None and self._replace_broken(kind, pool)
+            reason = ("Fleet worker stopped; a replacement is ready for the next read: "
+                      if replaced else "Fleet worker stopped while its reader was closing: ")
+            return self._not_started(kind, path, reason + str(exc))
+        except Exception as exc:
+            return self._not_started(kind, path, "Fleet process read failed: " + str(exc))
+        finally:
+            self._drain_registry()
+            if future is not None:
+                with self._lock:
+                    self._futures.discard(future)
+
+    def summary(self, path, config, budget):
+        return self._request("summary", path, config, budget)
+
+    def detail(self, path, config):
+        return self._request("detail", path, config, 15.0)["row"]
+
+    def _shutdown_pools(self, pools):
+        import signal
+        self._drain_registry()
+        processes = [process for pool in pools
+                     for process in list((getattr(pool, "_processes", None) or {}).values())]
+        managers = [getattr(pool, "_executor_manager_thread", None) for pool in pools]
+        tokens = {self._tokens[pool] for pool in pools}
+        for pool in pools:
+            pool.shutdown(wait=False, cancel_futures=True)
+
+        def owners_snapshot():
+            self._drain_registry()
+            with self._lock:
+                return [(group, owner) for token in tokens
+                        for group, owner in self._owned[token].items()]
+
+        def signal_owned(signum):
+            owners = owners_snapshot()
+            if os.name != "posix":
+                return
+            snapshot = {}
+            if sys.platform.startswith("linux"):
+                try:
+                    with os.scandir("/proc") as entries:
+                        for entry in entries:
+                            if entry.name.isdigit():
+                                observed = _fleet_process_identity(int(entry.name))
+                                if observed is not None:
+                                    snapshot[int(entry.name)] = observed
+                except OSError:
+                    pass
+            for group, owner in owners:
+                # An IPC-recorded matching leader/child anchors this particular
+                # session generation. A reused PID/PGID alone is insufficient.
+                anchored = any((snapshot.get(pid) if snapshot else _fleet_process_identity(pid))
+                               == (start, group, group)
+                               for pid, start in list(owner["members"].items()))
+                if not anchored:
+                    continue
+                with self._lock:
+                    owner["members"].update({pid: observed[0] for pid, observed in snapshot.items()
+                                              if observed[1:] == (group, group)})
+                if signum is not None:
+                    try:
+                        os.killpg(group, signum)
+                    except ProcessLookupError:
+                        pass
+
+        def reap_owned():
+            # Subreaping changes adoption only; waitpid is restricted to the
+            # exact child/start identities registered by our workers.
+            for group, owner in owners_snapshot():
+                for pid, start in list(owner["members"].items()):
+                    if pid == group or _fleet_process_identity(pid) != (start, group, group):
+                        continue
+                    try:
+                        os.waitpid(pid, os.WNOHANG)
+                    except ChildProcessError:
+                        pass
+
+        def join_until(seconds):
+            until = time.monotonic() + seconds
+            while True:
+                self._drain_registry()
+                reap_owned()
+                alive = [process for process in processes if process.is_alive()]
+                remaining = until - time.monotonic()
+                if remaining <= 0:
+                    break
+                # Keep draining synchronous child-start messages while waiting.
+                if not alive:
+                    time.sleep(min(.01, remaining))
+                else:
+                    alive[0].join(min(.025, remaining))
+                if not alive and not any(_fleet_process_identity(pid) == (start, group, group)
+                        for group, owner in owners_snapshot() for pid, start in list(owner["members"].items())):
+                    break
+
+        signal_owned(None)
+        join_until(.2)
+        signal_owned(signal.SIGTERM)
+        for process in processes:
+            if process.is_alive() and _fleet_process_identity(process.pid) is None:
+                process.terminate()
+        join_until(.6)
+        if os.name == "posix":
+            signal_owned(signal.SIGKILL)
+        for process in processes:
+            if process.is_alive():
+                process.kill()
+        join_until(.4)
+        reap_owned()
+        until = time.monotonic() + .2
+        for manager in managers:
+            if manager is not None:
+                manager.join(max(0.0, until - time.monotonic()))
+
+    def close(self):
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            futures = list(self._futures)
+            pools = [self._summary_pool, self._detail_pool, *self._retired]
+        for future in futures:
+            future.cancel()
+        try:
+            self._shutdown_pools(pools)
+        finally:
+            with self._registry_lock:
+                self._registry.close()
+            if self._subreaper_acquired:
+                _fleet_subreaper(False)
+
+
+class FairWorkGate:
+    """FIFO permits with direct handoff; only the next waiter is awakened."""
+    def __init__(self, permits=1):
+        self.available = permits
+        self.waiters = []
+        self.lock = threading.Lock()
+
+    def acquire(self, timeout=None):
+        ready = threading.Event()
+        with self.lock:
+            if self.available and not self.waiters:
+                self.available -= 1
+                return True
+            self.waiters.append(ready)
+        try:
+            if ready.wait(timeout):
+                return True
+        except BaseException:
+            with self.lock:
+                assigned = ready not in self.waiters
+                if not assigned:
+                    self.waiters.remove(ready)
+            if assigned:
+                self.release()
+            raise
+        with self.lock:
+            if ready in self.waiters:
+                self.waiters.remove(ready)
+                return False
+            # A release assigned this permit at the timeout boundary.
+            return True
+
+    def release(self):
+        with self.lock:
+            if self.waiters:
+                self.waiters.pop(0).set()
+            else:
+                self.available += 1
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, *exc):
+        self.release()
+
+
+FLEET_READ_BUDGET_CEILING = 120.0
+
+
+class FleetSummaryCache:
+    """Reuse only complete reads whose local inputs can be checked again.
+
+    This is deliberately narrower than the set of repositories Git supports.
+    Unusual layouts and dependencies take the existing full-read path instead.
+    Fingerprints describe metadata, never file contents or credentials.
+    """
+
+    # Local Linux filesystems with high-resolution change timestamps. Network,
+    # FUSE, unknown and cross-device trees are not evidence of unchanged data.
+    _LOCAL_FS = {0xEF53, 0x58465342, 0x9123683E, 0x01021994}
+
+    def __init__(self, root: str):
+        self.root = root
+        self.entries = {}
+        self.prepared = {}
+        self.config_probes = {}
+        self.output_probes = {}
+        self.walk_slots = FairWorkGate(2)
+        self.full_reads = FairWorkGate(8)
+        self.full_read_budget = 10.0
+        # Per-repository budget after a read ran out of time: a slow but complete
+        # read is kept, instead of being cut at the base budget and repeated every cycle.
+        self.repo_budgets = {}
+        self.summary_runner = None
+        self.ineligible_until = {}
+        self.probe_details = {}
+        self.launch_environment = self._environment_token()
+        self.lock = threading.Lock()
+        self.git = shutil.which("git")
+        self.git_initial = self._external_file(self.git) if self.git else None
+        self.attribute_paths = self._probe_attribute_paths(root)
+        # A replaced git binary (a package upgrade) used to disable the cache until a restart.
+        # It is now adopted once it has settled; see _rebaseline_git.
+        self.git_rebaselines = 0
+        self._rebaseline_lock = threading.Lock()
+
+    # dpkg replaces /usr/bin/git by rename and keeps the archive mtime, so the inode change
+    # time marks the install. Wait this long after it before adopting the new binary.
+    GIT_SETTLE_SECONDS = 120.0
+
+    @staticmethod
+    def _probe_attribute_paths(root):
+        paths = []
+        for variable in ("GIT_ATTR_SYSTEM", "GIT_ATTR_GLOBAL"):
+            value, rc, err = GitRepo(root)._run("var", variable, timeout=2)
+            if rc or err or not value.strip():
+                return None
+            paths.append(value.rstrip("\n"))
+        return paths
+
+    def _rebaseline_git(self, git):
+        """Adopt a replaced git binary once it has settled. True when adopted.
+
+        Every cached summary and probe memo came from the previous binary, so all
+        are dropped: each repository is read in full again before it is cached.
+        Fingerprints also hash the git token, so an old entry can never match.
+        """
+        if git is None or not isinstance(git[1], tuple):
+            return False
+        changed_ns = max(git[1][7], git[1][8])
+        if time.time_ns() - changed_ns < self.GIT_SETTLE_SECONDS * 1e9:
+            return False
+        with self._rebaseline_lock:
+            if self._external_file(self.git) != git:
+                return False
+            if git == self.git_initial:
+                return self.attribute_paths is not None
+            attribute_paths = self._probe_attribute_paths(self.root)
+            with self.lock:
+                self.entries.clear()
+            self.config_probes.clear()
+            self.output_probes.clear()
+            self.attribute_paths = attribute_paths
+            self.git_initial = git
+            self.git_rebaselines += 1
+            return attribute_paths is not None
+
+    @staticmethod
+    def _environment_token():
+        return tuple(sorted((k, v) for k, v in os.environ.items()
+                            if k.startswith("GIT_") or k in ("PATH", "HOME", "XDG_CONFIG_HOME", "GITREAL_STASH_INSPECT_LIMIT")))
+
+    def _oversized(self, path):
+        # Negative optimization evidence only: full Git observations still run.
+        self.ineligible_until[path] = time.monotonic() + 60
+        self.probe_details[path]["outcome"] = "oversized"
+        return None
+
+    @staticmethod
+    def _local_fs(path):
+        if not sys.platform.startswith("linux"):
+            return False
+        try:
+            import ctypes
+            buf = (ctypes.c_long * 32)()
+            # Reuse the ABI handle, never a filesystem result: every path is
+            # still checked freshly, including after a mount/layout change.
+            if getattr(FleetSummaryCache, '_libc', None) is None:
+                FleetSummaryCache._libc = ctypes.CDLL(None, use_errno=True)
+            if FleetSummaryCache._libc.statfs(os.fsencode(path), ctypes.byref(buf)) != 0:
+                return False
+            return buf[0] & 0xFFFFFFFF in FleetSummaryCache._LOCAL_FS
+        except (OSError, AttributeError, TypeError):
+            return False
+
+    @staticmethod
+    def _stat_tuple(info):
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink,
+                info.st_uid, info.st_gid, info.st_size, info.st_mtime_ns,
+                info.st_ctime_ns)
+
+    def _external_file(self, path):
+        if not path:
+            return None
+        try:
+            link = os.lstat(path)
+            if stat.S_ISLNK(link.st_mode):
+                # Indirect external inputs can themselves have moving parents.
+                return None
+            if path == os.devnull:
+                return (path, "null")
+            if not stat.S_ISREG(link.st_mode) or not self._local_fs(path) or not os.access(path, os.R_OK):
+                return None
+            return (path, self._stat_tuple(link))
+        except FileNotFoundError:
+            # A missing file under a network mount is not reliably absent.
+            parent = os.path.dirname(path) or "."
+            try:
+                while True:
+                    try:
+                        info = os.stat(parent)
+                        break
+                    except FileNotFoundError:
+                        higher = os.path.dirname(parent) or "."
+                        if higher == parent:
+                            return None
+                        parent = higher
+                if not stat.S_ISDIR(info.st_mode) or not os.access(parent, os.X_OK) or not self._local_fs(parent):
+                    return None
+                return (path, "absent")
+            except OSError:
+                return None
+        except OSError:
+            return None
+
+    def _external_inputs(self):
+        if (self.attribute_paths is None or self.git_initial is None
+                or self._environment_token() != self.launch_environment):
+            return None
+        git = self._external_file(self.git)
+        if git != self.git_initial and not self._rebaseline_git(git):
+            # Attribute paths and Git behavior may also have changed. Until the
+            # new binary has settled and been adopted, every read is a full read.
+            return None
+        xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+        paths = [__file__, os.path.join(xdg, "git", "ignore"),
+                 os.path.expanduser("~/.ssh/config"), *self.attribute_paths]
+        result = [git]
+        for path in paths:
+            token = self._external_file(path)
+            if token is None:
+                return None
+            result.append(token)
+        return result
+
+    def _ignored_output(self, path):
+        """Exclude our own output only when Git excludes the entire directory."""
+        if (os.path.abspath(path) != self.root
+                or os.path.lexists(os.path.join(path, ".git", "refs", "stash"))
+                or os.path.lexists(os.path.join(path, ".git", "packed-refs"))):
+            return False
+        repo = GitRepo(path)
+        _, rc, err = repo._run("check-ignore", "-q", "--", OUTPUT_DIRNAME + "/", timeout=2)
+        if rc or err:
+            return False
+        tracked, rc, err = repo._run("ls-files", "--cached", "-z", "--", OUTPUT_DIRNAME, timeout=2)
+        return rc == 0 and not err and not tracked
+
+    def _fingerprint(self, path):
+        """Return a conservative tree/config fingerprint or None on uncertainty."""
+        details = {"outcome": "unsupported_input", "wait_seconds": 0.0, "service_seconds": 0.0}
+        self.probe_details[path] = details
+        try:
+            if time.monotonic() < self.ineligible_until.get(path, 0):
+                details["outcome"] = "oversized_cooldown"
+                return None
+            if any(os.environ.get(k) for k in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE",
+                    "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                    "GIT_NAMESPACE", "GIT_REPLACE_REF_BASE", "GIT_GRAFT_FILE")):
+                return None
+            gitdir = os.path.join(path, ".git")
+            if not stat.S_ISDIR(os.lstat(gitdir).st_mode) or not self._local_fs(path):
+                return None
+            for name in ("commondir", "worktrees", "objects/info/alternates", "objects/info/http-alternates"):
+                if os.path.lexists(os.path.join(gitdir, name)):
+                    return None
+            if os.path.lexists(os.path.join(path, ".gitmodules")):
+                return None
+            external = self._external_inputs()
+            if external is None:
+                return None
+            config_paths = [os.path.join(gitdir, "config"),
+                            os.environ.get("GIT_CONFIG_SYSTEM", "/etc/gitconfig"),
+                            os.environ.get("GIT_CONFIG_GLOBAL", os.path.expanduser("~/.gitconfig")),
+                            os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "git/config")]
+            tokens = [self._external_file(p) for p in config_paths]
+            if any(t is None for t in tokens):
+                return None
+            env_token = self._environment_token()
+            config_key = (repr(tokens), env_token)
+            memo = self.config_probes.get(path)
+            if memo and memo[0] == config_key:
+                cfg, rc, err = memo[1]
+            else:
+                cfg, rc, err = GitRepo(path)._run("config", "--null", "--list", "--show-origin", timeout=2)
+                if rc == 0 and not err:
+                    self.config_probes[path] = (config_key, (cfg, rc, err))
+                else:
+                    self.config_probes.pop(path, None)
+            if rc or err or (cfg and not cfg.endswith("\0")):
+                return None
+            records = cfg.split("\0")
+            if len(records) % 2 != 1:
+                return None
+            covered = {os.path.abspath(p) for p in config_paths}
+            for origin in records[0:-1:2]:
+                if origin.startswith("file:"):
+                    if os.path.abspath(os.path.join(path, os.path.expanduser(origin[5:]))) not in covered:
+                        return None
+                elif origin != "command line:":
+                    return None
+            has_filters = False
+            has_worktree = False
+            for record in records[1::2]:
+                key, sep, _ = record.partition("\n")
+                key = key.lower()
+                if not sep or key == "include.path" or key.startswith("includeif.") or key in {"core.excludesfile", "core.attributesfile", "core.hookspath",
+                                      "extensions.worktreeconfig"}:
+                    return None
+                if key.startswith("submodule."):
+                    return None
+                has_filters = has_filters or key.startswith("filter.")
+                has_worktree = has_worktree or key == "core.worktree"
+            if has_filters and any(item[1] != "absent" and item[1] != "null"
+                                   for item in external[-len(self.attribute_paths):]):
+                return None
+            digest = hashlib.sha256()
+            digest.update(repr(external).encode("utf-8", "surrogateescape"))
+            digest.update(cfg.encode("utf-8", "surrogateescape"))
+            digest.update(repr(env_token).encode("utf-8", "surrogateescape"))
+            if has_worktree:
+                return None
+            device = os.lstat(path).st_dev
+            output_key = (config_key, repr(external), repr([self._external_file(p) for p in
+                          (os.path.join(path, ".gitignore"), os.path.join(gitdir, "info/exclude"),
+                           os.path.join(gitdir, "index"), os.path.join(gitdir, "refs", "stash"),
+                           os.path.join(gitdir, "packed-refs"))]))
+            output_memo = self.output_probes.get(path)
+            if output_memo and output_memo[0] == output_key:
+                ignored_output = output_memo[1]
+            else:
+                ignored_output = self._ignored_output(path)
+                self.output_probes[path] = (output_key, ignored_output)
+            # Bound Python/syscall contention only during the local stat walk.
+            # Git configuration/ignore reads stay outside this resource.
+            stack = [(path, "", False)]
+            visited, discovered = 0, 1
+            while stack:
+                # Yield between bounded batches: a large peer cannot monopolize
+                # the Python/syscall resource. Unbounded inventories reread Git.
+                wait_started = time.monotonic()
+                admitted = self.walk_slots.acquire(timeout=2)
+                details["wait_seconds"] += time.monotonic() - wait_started
+                if not admitted:
+                    details["outcome"] = "metadata_contention"
+                    return None
+                service_started = time.monotonic()
+                try:
+                    for _ in range(256):
+                        if not stack:
+                            break
+                        visited += 1
+                        if visited > 8192:
+                            return self._oversized(path)
+                        current, relative, in_git = stack.pop()
+                        info = os.lstat(current)
+                        if info.st_dev != device:
+                            return None
+                        digest.update(os.fsencode(relative) + b"\0")
+                        if ignored_output and relative == OUTPUT_DIRNAME:
+                            if not stat.S_ISDIR(info.st_mode):
+                                return None
+                            # Contents cannot influence Git while the whole directory is
+                            # ignored and no path within it is tracked. Git can still
+                            # distinguish an empty directory from a nonempty one.
+                            with os.scandir(current) as entries:
+                                nonempty = next(entries, None) is not None
+                            digest.update(repr((info.st_dev, info.st_ino, info.st_mode,
+                                                info.st_uid, info.st_gid, nonempty)).encode("ascii") + b"\0")
+                            continue
+                        digest.update(struct.pack(">QQQQQQQqq", *self._stat_tuple(info)))
+                        if stat.S_ISLNK(info.st_mode):
+                            if in_git or os.path.basename(current) in (".gitattributes", ".gitignore"):
+                                return None
+                            digest.update(os.fsencode(os.readlink(current)) + b"\0")
+                        elif stat.S_ISDIR(info.st_mode):
+                            names = []
+                            with os.scandir(current) as entries:
+                                for entry in entries:
+                                    discovered += 1
+                                    if discovered > 8192:
+                                        return self._oversized(path)
+                                    names.append(entry.name)
+                            for name in sorted(names, reverse=True):
+                                child = os.path.join(current, name)
+                                rel = os.path.join(relative, name)
+                                if has_filters and (name == ".gitattributes" or rel == ".git/info/attributes"):
+                                    return None
+                                stack.append((child, rel, in_git or name == ".git"))
+                        elif not stat.S_ISREG(info.st_mode):
+                            return None
+                finally:
+                    details["service_seconds"] += time.monotonic() - service_started
+                    self.walk_slots.release()
+            details["outcome"] = "complete"
+            return digest.digest()
+        except (OSError, ValueError, UnicodeError, struct.error):
+            return None
+
+    @staticmethod
+    def _index_supported(path):
+        raw, rc, err = GitRepo(path)._run("ls-files", "--stage", "-z", timeout=2)
+        if rc or err or (raw and not raw.endswith("\0")):
+            return False
+        for record in raw.split("\0"):
+            if not record:
+                continue
+            meta, sep, filename = record.partition("\t")
+            fields = meta.split()
+            if not sep or len(fields) != 3 or fields[0] == "160000":
+                return False
+            # Attributes staged in the index can be used even if absent on disk.
+            if os.path.basename(filename) == ".gitattributes":
+                return False
+        return True
+
+    @staticmethod
+    def _now():
+        return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+    def prepare(self, paths, config):
+        # Compatibility entry point; probes belong to independent repository work.
+        self.prepared = {}
+
+    def read(self, path, config):
+        check_clock = time.monotonic()
+        prepared = self.prepared.get(path)
+        if prepared is None:
+            observed = self._now()
+            config_token = hashlib.sha256(repr(config).encode("utf-8", "surrogateescape")).digest()
+            before = self._fingerprint(path)
+        else:
+            observed, config_token, before = prepared
+        before_details = dict(self.probe_details.get(path) or {})
+        with self.lock:
+            entry = self.entries.get(path)
+        if before is not None and entry and (before, config_token) == entry[0] and time.monotonic() < entry[2]:
+            row = dict(entry[1])
+            row["last_checked_at"] = observed
+            row["check_started_at"] = observed
+            row["check_completed_at"] = self._now()
+            row["check_duration_seconds"] = time.monotonic() - check_clock
+            row["observation_basis"] = "unchanged_metadata"
+            row.update(cache_probe_outcome=before_details.get("outcome"), cache_reuse="validated_hit",
+                       metadata_wait_seconds=before_details.get("wait_seconds"),
+                       metadata_service_seconds=before_details.get("service_seconds"))
+            return row
+        probe_duration = time.monotonic() - check_clock
+        queued_at = time.monotonic()
+        with self.lock:
+            budget = max(self.full_read_budget, self.repo_budgets.get(path, 0.0))
+        with self.full_reads:
+            worker_pid = None
+            if self.summary_runner is not None:
+                packet = self.summary_runner(path, dict(config), budget)
+                row = packet['row']
+                read_started_at = packet['read_started_at']
+                read_completed_at = packet['read_completed_at']
+                worker_pid = packet['worker_pid']
+                started = packet['started_monotonic']
+                queue_duration = max(0.0, started - queued_at) if started is not None else None
+                read_duration = packet['read_duration_seconds']
+            else:
+                read_started_at = self._now()
+                read_clock = time.monotonic()
+                queue_duration = read_clock - queued_at
+                previous_deadline = getattr(_FLEET_READ_LOCAL, "deadline", None)
+                _FLEET_READ_LOCAL.deadline = read_clock + budget
+                try:
+                    row = repo_summary(path, config)
+                    read_completed_at = self._now()
+                finally:
+                    if previous_deadline is None:
+                        del _FLEET_READ_LOCAL.deadline
+                    else:
+                        _FLEET_READ_LOCAL.deadline = previous_deadline
+                read_duration = time.monotonic() - read_clock
+                if read_duration > budget:
+                    row = _invalidate_fleet_row(row, "Fleet full-read work budget exceeded; retrying")
+        exceeded = ((read_duration is not None and read_duration > budget)
+                    or "work budget exceeded" in str(row.get("error") or ""))
+        with self.lock:
+            if exceeded:
+                # Double the next attempt's budget (bounded), so the repository gets one complete reading.
+                self.repo_budgets[path] = min(FLEET_READ_BUDGET_CEILING, max(budget, read_duration or 0.0) * 2)
+            elif row.get("read_complete") is True and read_duration is not None and path in self.repo_budgets:
+                # Keep 3x headroom over the last complete read; drop the override once the base budget covers it.
+                keep = read_duration * 3
+                if keep <= self.full_read_budget:
+                    self.repo_budgets.pop(path, None)
+                else:
+                    self.repo_budgets[path] = min(FLEET_READ_BUDGET_CEILING, keep)
+        row["read_budget_seconds"] = budget
+        row["last_read_at"] = read_started_at
+        row["last_checked_at"] = observed if before is not None else read_started_at
+        after = self._fingerprint(path) if before is not None else None
+        row.update(check_started_at=observed, check_completed_at=self._now(),
+                   check_duration_seconds=time.monotonic() - check_clock,
+                   probe_duration_seconds=probe_duration, read_duration_seconds=read_duration,
+                   read_queue_duration_seconds=queue_duration, read_worker_pid=worker_pid,
+                   read_started_at=read_started_at, read_completed_at=read_completed_at,
+                   observation_basis="full_read")
+        after_details = dict(self.probe_details.get(path) or {})
+        row.update(cache_probe_outcome=before_details.get("outcome"), cache_reuse="full_read",
+                   metadata_wait_seconds=before_details.get("wait_seconds"),
+                   metadata_service_seconds=before_details.get("service_seconds"))
+        changed_config = config_token != hashlib.sha256(repr(config).encode("utf-8", "surrogateescape")).digest()
+        if (before is not None and before != after) or changed_config:
+            row = _invalidate_fleet_row(row, "Repository inputs changed during inspection; retrying")
+        if row.get("read_complete") is not True or row.get("error"):
+            row = _invalidate_fleet_row(row, row.get("error") or "Repository inventory incomplete")
+        can_cache = (before is not None and before == after and row.get("read_complete") is True
+                     and not row.get("error") and row.get("hooks", {}).get("read_complete") is True
+                     and self._index_supported(path))
+        with self.lock:
+            if can_cache:
+                self.entries[path] = ((after, config_token), dict(row), time.monotonic() + 3600)
+            elif (before_details.get("outcome") != "metadata_contention"
+                  and after_details.get("outcome") != "metadata_contention"):
+                self.entries.pop(path, None)
+            # A deferred proof never refreshes cached evidence. Retained entries
+            # require a later complete matching fingerprint/config and live TTL.
+        return row
+
+    def retain(self, paths):
+        selected = set(paths)
+        with self.lock:
+            self.entries = {p: value for p, value in self.entries.items() if p in selected}
+
+
+
+def fleet_substantive_digest(state: dict) -> str:
+    return FleetApp.substantive_digest(state)
+
+
 class FleetApp:
-    def __init__(self, root: str, port: int, interval: float, pinned=None, registry_paths=None):
+    @staticmethod
+    def substantive_digest(state: dict) -> str:
+        """Deterministic SHA-256 over substantive fleet state, ignoring volatile clocks, PIDs, publication_id, and relative-time text."""
+        import hashlib as _hashlib
+        volatile_row = {
+            "generated_at", "last_checked_at", "last_read_at", "observation_basis",
+            "check_started_at", "check_completed_at", "check_duration_seconds",
+            "probe_duration_seconds", "read_duration_seconds", "read_queue_duration_seconds",
+            "read_started_at", "read_completed_at", "read_worker_pid",
+            "metadata_wait_seconds", "metadata_service_seconds",
+            "cache_hit", "cache_reuse", "cache_probe_outcome", "read_ms", "duration_ms",
+        }
+        norm_repos = []
+        for row in state.get("repos") or []:
+            if not isinstance(row, dict):
+                continue
+            cleaned = {k: v for k, v in row.items() if k not in volatile_row}
+            if isinstance(cleaned.get("last_commit"), dict):
+                lc = dict(cleaned["last_commit"])
+                lc.pop("when", None)
+                cleaned["last_commit"] = lc
+            if isinstance(cleaned.get("actions"), dict):
+                acts = {}
+                for ak, av in cleaned["actions"].items():
+                    if isinstance(av, dict):
+                        ac = dict(av)
+                        ac.pop("publication_id", None)
+                        acts[ak] = ac
+                    else:
+                        acts[ak] = av
+                cleaned["actions"] = acts
+            norm_repos.append(cleaned)
+        norm_repos.sort(key=lambda r: str(r.get("path") or r.get("name") or ""))
+        totals = dict(state.get("totals") or {})
+        totals.pop("cache_probe_outcomes", None)
+        payload = {
+            "root": state.get("root"),
+            "read_complete": state.get("read_complete"),
+            "read_errors": state.get("read_errors"),
+            "registry_authority": state.get("registry_authority"),
+            "drift_unregistered": state.get("drift_unregistered"),
+            "drift_missing": state.get("drift_missing"),
+            "totals": totals,
+            "repos": norm_repos,
+        }
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+        return _hashlib.sha256(encoded).hexdigest()
+
+
+    def __init__(self, root: str, port: int, interval: float, pinned=None, registry_paths=None,
+                 registry_file=None, publish_on_change: bool = False,
+                 publish_heartbeat: float = 300.0, publish_min_interval: float = 10.0,
+                 outdir: str | None = None):
         self.root = os.path.abspath(root)
         self.port, self.interval = port, interval
         self.pinned = list(pinned or [])
         self.registry_authority = registry_paths is not None
         self.registry_paths = list(registry_paths or [])
-        self.outdir = os.path.join(self.root, OUTPUT_DIRNAME)
+        # The reader runs for days. Re-reading its registry file each scan lets a
+        # retired or moved repository stop counting as missing without a restart.
+        self.registry_file = registry_file if self.registry_authority else None
+        self.registry_reload_error = None
+        self.outdir = os.path.abspath(outdir) if outdir else os.path.join(self.root, OUTPUT_DIRNAME)
+        self.event_engine = None
         if os.path.islink(self.outdir):
             raise OSError("Refusing a symlinked GIT_REAL output directory")
         os.makedirs(self.outdir, exist_ok=True)
@@ -4236,50 +5737,299 @@ class FleetApp:
         self.state, self.lock = {}, threading.Lock()
         self.scan_lock = threading.Lock()
         self.drift = {}
+        self.rows = {}
+        self.rows_dirty = False
+        self.inventory_error = None
+        self.active = {}
+        self.full_reads = FairWorkGate(8)
+        self.process_reader = None
+        self.config_version = repr(self.config)
+        self.publish_on_change = bool(publish_on_change)
+        self.publish_heartbeat = max(0.05, float(publish_heartbeat))
+        self.publish_min_interval = max(0.0, float(publish_min_interval))
+        self._content_revision = 0
+        self._last_substantive_digest = None
+        self._last_disk_publish_mono = 0.0
+        self._last_heartbeat_at = None
+        self._last_publish_reason = "initial"
+        self._pending_substantive_write = False
+        self.publish_stats = {
+            "mode": "publish_on_change" if self.publish_on_change else "every_scan",
+            "heartbeat_seconds": self.publish_heartbeat,
+            "min_interval_seconds": self.publish_min_interval,
+            "disk_writes": 0,
+            "substantive_writes": 0,
+            "heartbeat_writes": 0,
+            "skipped_unchanged": 0,
+        }
         self.repo_paths = self._discover()
+
+    def _reload_registry(self) -> None:
+        if not self.registry_file:
+            return
+        try:
+            self.registry_paths = load_registry_repo_paths(self.registry_file)
+            self.registry_reload_error = None
+        except (OSError, ValueError) as exc:
+            # Keep the last list that loaded; report each distinct failure once.
+            if str(exc) != self.registry_reload_error:
+                self.registry_reload_error = str(exc)
+                print(f"[gitreal] registry reload failed; keeping the last loaded list: {exc}",
+                      file=sys.stderr)
 
     def _discover(self) -> list[str]:
         if self.registry_authority:
-            self.drift = registry_fleet_paths(self.root, self.registry_paths)
+            self._reload_registry()
+            try:
+                self.drift = registry_fleet_paths(self.root, self.registry_paths)
+            except OSError as exc:
+                # Drift discovery is advisory; it cannot prevent independent
+                # observations of the authoritative registered selection.
+                self.drift = registry_fleet_paths(self.root, self.registry_paths, discover_drift=False)
+                self.drift['discovery_errors'] = [str(exc)]
             return list(self.drift.get("present") or [])
         return discover_repos(self.root, pinned=self.pinned)
 
-    def rescan(self):
+    def _assemble(self, paths):
+        rows = [self.rows.get(p) or {"path": p, "name": os.path.basename(p),
+                "read_complete": False, "error": "Initial inspection pending"} for p in paths]
+        state = build_fleet_state(self.root, paths, self.config,
+                                  registry_paths=self.registry_paths, precomputed=rows)
+        if self.registry_authority:
+            state.update(registry_authority=True,
+                         drift_unregistered=list(self.drift.get("drift_unregistered") or []),
+                         drift_missing=list(self.drift.get("drift_missing") or []))
+            for key in ("drift_unregistered", "drift_missing"):
+                state["totals"][key] = len(state[key])
+            discovery_errors = list(self.drift.get('discovery_errors') or [])
+            state['drift_discovery_complete'] = not discovery_errors
+            state['drift_discovery_errors'] = discovery_errors
+            if discovery_errors:
+                state['read_complete'] = False
+                state['read_errors'].append(drift_discovery_note(discovery_errors))
+            if state["drift_missing"] or self.registry_reload_error:
+                state["read_complete"] = False
+                state["read_errors"].append(self.registry_reload_error or "Registered repositories are missing")
+        if getattr(self, "summary_cache", None) is not None:
+            for source, target in (("last_read_at", "oldest_full_read_at"),
+                                   ("last_checked_at", "oldest_check_at")):
+                stamps = [r.get(source) for r in rows]
+                state[target] = min(stamps) if stamps and all(stamps) else None
+        if self.inventory_error:
+            state['read_complete'] = False
+            state['read_errors'].append(self.inventory_error)
+        has_any_read = bool(self.rows) or not paths
+        if has_any_read:
+            digest_now = self.substantive_digest(state)
+            if self._last_substantive_digest is None:
+                self._content_revision = 1
+                self._last_substantive_digest = digest_now
+                self._pending_substantive_write = True
+            elif digest_now != self._last_substantive_digest:
+                self._content_revision += 1
+                self._last_substantive_digest = digest_now
+                self._pending_substantive_write = True
+        state["content_revision"] = self._content_revision
+        state["heartbeat_at"] = self._last_heartbeat_at or state.get("generated_at")
+        state["publish_reason"] = self._last_publish_reason
+        state["publish_stats"] = dict(self.publish_stats)
+        self.state = state
+        self.rows_dirty = False
+        return state
+
+    def _read_publish(self, path, config):
+        try:
+            cache = getattr(self, "summary_cache", None)
+            if cache:
+                row = cache.read(path, config)
+            else:
+                with self.full_reads:
+                    row = repo_summary(path, config)
+        except Exception as exc:
+            row = {"path": path, "name": os.path.basename(path), "read_complete": False,
+                   "error": str(exc), "last_checked_at": datetime.now(timezone.utc).isoformat()}
+        if row.get("read_complete") is not True or row.get("error"):
+            row = _invalidate_fleet_row(row, row.get("error") or "Repository inventory incomplete")
+            row["observation_basis"] = "error"
+        else:
+            now_iso = datetime.now(timezone.utc).isoformat()
+            row.setdefault("last_checked_at", now_iso)
+            row.setdefault("last_read_at", row["last_checked_at"])
+            if not row.get("observation_basis"):
+                row["observation_basis"] = (
+                    "cache_validated_unchanged"
+                    if row.get("cache_hit") is True or (row.get("last_read_at") and row.get("last_checked_at") and row["last_read_at"] != row["last_checked_at"])
+                    else "full_read"
+                )
+        with self.lock:
+            if path in self.repo_paths and repr(config) == repr(self.config):
+                self.rows[path] = row
+                self.rows_dirty = True
+        return row
+
+    def rescan(self, wait=True):
+        # Discovery owns its own lane; no repository input probe runs here.
         with self.scan_lock:
             try:
                 paths = self._discover()
-                state = build_fleet_state(
-                    self.root, paths, self.config, registry_paths=self.registry_paths,
-                )
-                if self.registry_authority:
-                    state["registry_authority"] = True
-                    state["drift_unregistered"] = list(self.drift.get("drift_unregistered") or [])
-                    state["drift_missing"] = list(self.drift.get("drift_missing") or [])
-                    state["totals"]["drift_unregistered"] = len(state["drift_unregistered"])
-                    state["totals"]["drift_missing"] = len(state["drift_missing"])
-                    if state["drift_missing"]:
-                        state["read_complete"] = False
-                        state["read_errors"].append("Registered repositories are missing")
+                cache = getattr(self, "summary_cache", None)
+                if cache:
+                    cache.full_read_budget = max(0.5, min(10.0, self.interval / 3))
+                    cache.retain(paths)
+                with self.lock:
+                    self.repo_paths = paths
+                    if repr(self.config) != self.config_version:
+                        self.rows = {p: _invalidate_fleet_row(r, "Observation configuration changed; inspection pending")
+                                     for p, r in self.rows.items()}
+                        self.config_version = repr(self.config)
+                    self.inventory_error = None
+                    self.rows = {p: r for p, r in self.rows.items() if p in paths}
+                    self._assemble(paths)
+                if wait:
+                    build_fleet_state(self.root, paths, self.config,
+                                      summary_reader=self._read_publish)
+                else:
+                    for path in paths:
+                        previous = self.active.get(path)
+                        if previous is None or not previous.is_alive():
+                            worker = threading.Thread(target=self._read_publish,
+                                                      args=(path, dict(self.config)), daemon=True)
+                            self.active[path] = worker
+                            worker.start()
+                with self.lock:
+                    state = self._assemble(paths)
             except Exception as exc:  # noqa: BLE001
-                paths = []
                 state = _fleet_failure_state(self.root, f"Fleet refresh failed: {exc}")
                 state["registry_authority"] = self.registry_authority
-            try:
-                atomic_write_text(os.path.join(self.outdir, "git-real-fleet.json"),
-                                  json.dumps(state, indent=2) + "\n")
-                if not self.config.get("quick"):
-                    atomic_write_text(os.path.join(self.outdir, "git-real-fleet.html"),
-                                      render_fleet_html(state, self.port, self.interval))
-            except OSError as exc:
-                state["read_complete"] = False
-                state["read_errors"].append(f"Fleet snapshot publication failed: {exc}")
-            with self.lock:
-                self.repo_paths, self.state = paths, state
-            return state
+                with self.lock:
+                    self.inventory_error = state["read_errors"][0]
+                    self.state = state
+            now_mono = time.monotonic() if hasattr(time, "monotonic") else (time.time() if hasattr(time, "time") else 0.0)
+            should_write = True
+            reason = "poll"
+            if self.publish_on_change:
+                elapsed = now_mono - self._last_disk_publish_mono if self._last_disk_publish_mono > 0 else float("inf")
+                if self._last_disk_publish_mono == 0.0:
+                    should_write = True
+                    reason = "initial"
+                elif self._pending_substantive_write and elapsed >= self.publish_min_interval:
+                    should_write = True
+                    reason = "substantive_change"
+                elif elapsed >= self.publish_heartbeat:
+                    should_write = True
+                    reason = "heartbeat"
+                else:
+                    should_write = False
+                    self.publish_stats["skipped_unchanged"] += 1
+            if should_write:
+                hb_iso = datetime.now(timezone.utc).isoformat()
+                with self.lock:
+                    self._last_heartbeat_at = hb_iso
+                    self._last_publish_reason = reason
+                    self._last_disk_publish_mono = now_mono
+                    if reason in ("initial", "substantive_change"):
+                        self._pending_substantive_write = False
+                        self.publish_stats["substantive_writes"] += 1
+                    elif reason == "heartbeat":
+                        self.publish_stats["heartbeat_writes"] += 1
+                    self.publish_stats["disk_writes"] += 1
+                    state = dict(state)
+                    state["content_revision"] = self._content_revision
+                    state["heartbeat_at"] = hb_iso
+                    state["publish_reason"] = reason
+                    state["publish_stats"] = dict(self.publish_stats)
+                    self.state = state
+                try:
+                    atomic_write_text(os.path.join(self.outdir, "git-real-fleet.json"),
+                                      json.dumps(state, indent=2) + "\n")
+                    if not self.config.get("quick"):
+                        atomic_write_text(os.path.join(self.outdir, "git-real-fleet.html"),
+                                          render_fleet_html(state, self.port, self.interval))
+                except OSError as exc:
+                    with self.lock:
+                        self.state = dict(self.state, read_complete=False,
+                                          read_errors=[f"Fleet snapshot publication failed: {exc}"])
+            else:
+                with self.lock:
+                    self.state = dict(self.state, publish_stats=dict(self.publish_stats))
+            return self.state
 
     def get_state(self):
         with self.lock:
-            return self.state
+            state = self._assemble(self.repo_paths) if self.rows_dirty else self.state
+        ev_eng = getattr(self, "event_engine", None)
+        if ev_eng is not None and state:
+            state = ev_eng.stamp_state(state)
+        if "oldest_check_at" not in state:
+            return state
+        # These ages are calculated on every request, including during a long scan.
+        state = dict(state)
+        state["generated_at"] = datetime.now(timezone.utc).isoformat()
+        state["content_revision"] = self._content_revision
+        state["heartbeat_at"] = self._last_heartbeat_at or state["generated_at"]
+        state["publish_stats"] = dict(self.publish_stats)
+        # A row unchecked for longer than this becomes unknown; pages hold a repository's
+        # separate live read to the same limit.
+        state["check_interval_seconds"] = self.interval
+        now = datetime.now(timezone.utc)
+        for source, target in (("oldest_full_read_at", "full_read_age_seconds"),
+                               ("oldest_check_at", "check_age_seconds")):
+            try:
+                age = (now - datetime.fromisoformat(state[source])).total_seconds()
+                state[target] = max(0, age) if age >= -1 else None
+            except (TypeError, ValueError):
+                state[target] = None
+        overdue = []
+        for original in state.get("repos", []):
+            row = original
+            try:
+                age = (now - datetime.fromisoformat(original["last_checked_at"])).total_seconds()
+                if age < -1:
+                    age = float("inf")
+            except (KeyError, TypeError, ValueError):
+                age = float("inf")
+            if age > self.interval:
+                row = _invalidate_fleet_row(original, "Repository check is overdue; current state is unknown")
+                overdue.append(row)
+            else:
+                overdue.append(row)
+        if any(r is not old for r, old in zip(overdue, state.get("repos", []))):
+            state["repos"] = overdue
+            state["read_complete"] = False
+            state["observation_overdue"] = True
+            state["read_errors"] = list(state.get("read_errors") or []) + [
+                "One or more repository checks are overdue; current state is unknown"]
+            totals = dict(state.get("totals") or {})
+            totals.update(
+                unknown_repos=sum(r.get("read_complete") is not True for r in overdue),
+                unknown_unpushed_repos=sum(r.get("unpushed") is None for r in overdue),
+                clean_repos=sum(_repo_is_verified_clean(r) for r in overdue),
+                dirty_repos=sum(bool(r.get("dirty_files")) for r in overdue),
+                total_dirty_files=sum(r.get("dirty_files") or 0 for r in overdue),
+                total_side_branches=sum(r.get("side_branches") or 0 for r in overdue),
+                total_unpushed=(sum(r["unpushed"] for r in overdue)
+                                if all(r.get("unpushed") is not None for r in overdue) else None),
+                known_unpushed=sum(r.get("unpushed") or 0 for r in overdue),
+                unpushed_total_complete=all(r.get("unpushed") is not None for r in overdue),
+                total_stashes=sum(r.get("stashes") or 0 for r in overdue),
+                embedded_repos=sum(1 for r in overdue if r.get("read_complete") is True and r.get("embedded")),
+                heavy_repos=sum(1 for r in overdue if r.get("read_complete") is True
+                                and (r.get("push_weight") or {}).get("heavy")),
+                external_repos=sum(1 for r in overdue if r.get("read_complete") is True and r.get("external")),
+                repos_with_unmerged_stashes=sum(
+                    1 for r in overdue if r.get("read_complete") is True
+                    and (r.get("stash_summary") or {}).get("unmerged")),
+                local_closeout_complete_repos=sum(
+                    1 for r in overdue if (r.get("closeout") or {}).get("local_state_complete") is True),
+                object_storage_unknown_repos=sum(
+                    1 for r in overdue if r.get("read_complete") is not True
+                    or (r.get("object_storage") or {}).get("complete") is not True),
+                object_maintenance_repos=sum(
+                    1 for r in overdue if r.get("read_complete") is True
+                    and (r.get("object_storage") or {}).get("maintenance_required") is True),
+            )
+            state["totals"] = totals
+        return state
 
     def repo_state(self, path: str):
         path = os.path.abspath(path)
@@ -4287,7 +6037,1013 @@ class FleetApp:
             selected = {os.path.abspath(p) for p in self.repo_paths}
         if path not in selected:
             return {"error": "unknown repo"}
-        return build_state(GitRepo(path), self.config)
+        reader = getattr(self, "process_reader", None)
+        return reader.detail(path, dict(self.config)) if reader else build_state(GitRepo(path), self.config)
+
+
+
+
+# ----------------------------------------------------------------------------
+# Design C: event-driven fleet scheduler (--events, opt-in)
+# ----------------------------------------------------------------------------
+class FleetEventEngine:
+    """Inotify-driven fleet scheduler reusing GIT_REAL's own read/build/render engine.
+
+    Maintains WI-08's 3-clock contract:
+      - per-row last_read_at (only advances on a real repo read)
+      - per-row last_checked_at + observation_basis (watch-attested when healthy,
+        frozen at first pending change when dirty, or error/unknown on watch error)
+      - per-fleet content_revision + heartbeat_at
+    """
+
+    _IN_MODIFY = 0x2
+    _IN_ATTRIB = 0x4
+    _IN_CLOSE_WRITE = 0x8
+    _IN_MOVED_FROM = 0x40
+    _IN_MOVED_TO = 0x80
+    _IN_CREATE = 0x100
+    _IN_DELETE = 0x200
+    _IN_DELETE_SELF = 0x400
+    _IN_MOVE_SELF = 0x800
+    _IN_Q_OVERFLOW = 0x4000
+    _IN_IGNORED = 0x8000
+    _IN_ISDIR = 0x40000000
+    _IN_ONLYDIR = 0x01000000
+    _IN_DONT_FOLLOW = 0x02000000
+    _IN_EXCL_UNLINK = 0x04000000
+    _MASK = (
+        0x2 | 0x4 | 0x8 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800
+        | 0x01000000 | 0x02000000 | 0x04000000
+    )
+    _HEAVY_IGN_DIRS = frozenset({
+        "node_modules", ".venv", "venv", "__pycache__", ".git", ".cache",
+        "target", "dist", "build", ".next", ".nuxt", ".pytest_cache",
+        ".mypy_cache", ".ruff_cache", ".tox", "vendor",
+    })
+    _IGN_REASON = "Ignored paths have no proven durable copy"
+
+    def __init__(
+        self,
+        app: "FleetApp",
+        *,
+        debounce: float = 1.5,
+        max_latency: float = 10.0,
+        reconcile_cycle: float = 720.0,
+        rel_period: float = 30.0,
+        publish_period: float = 10.0,
+        inventory_period: float = 60.0,
+        readers: int = 4,
+        per_repo_watch_cap: int = 60000,
+        total_watch_cap: int = 150000,
+        ign_subdir_cap: int = 64,
+    ):
+        import ctypes
+        self.app = app
+        self.debounce = max(0.05, float(debounce))
+        self.max_latency = max(self.debounce, float(max_latency))
+        self.reconcile_cycle = max(0.5, float(reconcile_cycle))
+        self.rel_period = max(1.0, float(rel_period))
+        self.publish_period = max(0.2, float(publish_period))
+        self.inventory_period = max(1.0, float(inventory_period))
+        self.readers = max(1, int(readers))
+        self.per_repo_watch_cap = int(per_repo_watch_cap)
+        self.total_watch_cap = int(total_watch_cap)
+        self.ign_subdir_cap = int(ign_subdir_cap)
+
+        self._libc = ctypes.CDLL(None, use_errno=True)
+        self._fd = self._libc.inotify_init1(0o4000 | 0o2000000)
+        if self._fd < 0:
+            err = ctypes.get_errno()
+            raise OSError(err, f"inotify_init1 failed: {os.strerror(err)}")
+
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._threads: list[threading.Thread] = []
+
+        self.wd_map: dict[int, tuple[str, str, str]] = {}  # wd -> (owner_repo_or_root, dirpath, kind)
+        self.repo_watches: dict[str, set[int]] = {}
+        self.repo_ign_subdirs: dict[str, int] = {}
+        self.watch_errors: dict[str, int] = {}
+        self.ignored_dirs_map: dict[str, set[str]] = {}
+        self.ignore_memo: dict[str, dict[str, bool]] = {}
+        self.ign_present: dict[str, bool | None] = {}
+        self.linked_worktrees: dict[str, set[str]] = {}
+
+        self.states: dict[str, dict] = {}
+        self.probe_due: dict[str, float] = {}
+        self.inflight: set[str] = set()
+        self._inventory_dirty_at: float | None = None
+        self._last_inventory_check: float = 0.0
+        self._next_reconcile: float = float("inf")
+
+        self.overflow_count: int = 0
+        self.overflow_active: bool = False
+        self.overflow_started_wall: float = 0.0
+        self.stats = {
+            "events_total": 0,
+            "events_dropped_by_hook": 0,
+            "overflows": 0,
+            "reads_total": 0,
+            "reads_by_reason": {},
+            "probes_scheduled": 0,
+            "probes_run": 0,
+            "presence_flips": 0,
+            "modify_only_filtered": 0,
+            "rel_passes": 0,
+            "rel_fields_updated": 0,
+            "inventory_refreshes": 0,
+            "linked_worktrees_watched": 0,
+        }
+        # Optional test hooks for deterministic adverse fault injection
+        self.drop_event_predicate = None
+
+    @staticmethod
+    def _iso(ts: float | None) -> str | None:
+        if ts is None:
+            return None
+        return datetime.fromtimestamp(ts, timezone.utc).isoformat()
+
+    @classmethod
+    def _row_has_ignored(cls, row: dict | None) -> bool | None:
+        if not isinstance(row, dict):
+            return None
+        a = (row.get("actions") or {}).get("clean_ignored")
+        if not isinstance(a, dict) or "scope" not in a:
+            return None
+        return any(cls._IGN_REASON in str(x) for x in (a.get("reasons") or []))
+
+    def watch_healthy(self, repo: str) -> bool:
+        if self.overflow_active:
+            return False
+        if self.watch_errors.get(repo, 0) > 0:
+            return False
+        return bool(self.repo_watches.get(repo))
+
+    def _add_watch(self, owner: str, dirpath: str, kind: str) -> bool:
+        if kind not in ("root", "registry"):
+            if len(self.repo_watches.get(owner, ())) >= self.per_repo_watch_cap or len(self.wd_map) >= self.total_watch_cap:
+                self.watch_errors[owner] = self.watch_errors.get(owner, 0) + 1
+                return False
+        if os.path.islink(dirpath):
+            return False
+        try:
+            enc = os.fsencode(dirpath)
+        except OSError:
+            if kind not in ("root", "registry"):
+                self.watch_errors[owner] = self.watch_errors.get(owner, 0) + 1
+            return False
+        ctypes.set_errno(0)
+        wd = self._libc.inotify_add_watch(self._fd, enc, self._MASK)
+        if wd < 0:
+            err = ctypes.get_errno()
+            if err in (errno.ENOENT, errno.ENOTDIR):
+                return False
+            if kind not in ("root", "registry"):
+                self.watch_errors[owner] = self.watch_errors.get(owner, 0) + 1
+            return False
+        self.wd_map[wd] = (owner, dirpath, kind)
+        if kind not in ("root", "registry"):
+            self.repo_watches.setdefault(owner, set()).add(wd)
+        return True
+
+    def _remove_repo_watches(self, repo: str, kinds: tuple[str, ...] | None = None, mark_error: bool = False) -> int:
+        removed = 0
+        wds = list(self.repo_watches.get(repo, ()))
+        for wd in wds:
+            info = self.wd_map.get(wd)
+            if info is None:
+                self.repo_watches.get(repo, set()).discard(wd)
+                continue
+            if kinds is not None and info[2] not in kinds:
+                continue
+            self._libc.inotify_rm_watch(self._fd, wd)
+            self.wd_map.pop(wd, None)
+            self.repo_watches.get(repo, set()).discard(wd)
+            removed += 1
+        if kinds is None:
+            self.repo_watches.pop(repo, None)
+            self.repo_ign_subdirs.pop(repo, None)
+            self.ignored_dirs_map.pop(repo, None)
+            self.ignore_memo.pop(repo, None)
+            self.linked_worktrees.pop(repo, None)
+            if not mark_error:
+                self.watch_errors.pop(repo, None)
+        if mark_error:
+            self.watch_errors[repo] = self.watch_errors.get(repo, 0) + 1
+        return removed
+
+    def drop_repo_watches(self, repo: str, kinds: tuple[str, ...] | None = None, mark_error: bool = False) -> int:
+        """Test helper: detach watches for a repo (optionally only specific kinds such as ('ign',))."""
+        with self._lock:
+            return self._remove_repo_watches(os.path.abspath(repo), kinds=kinds, mark_error=mark_error)
+
+    def inject_overflow(self) -> None:
+        """Test helper / recovery path: handle IN_Q_OVERFLOW by forcing full re-read of every repo."""
+        now_wall = time.time()
+        now_mono = time.monotonic()
+        with self._lock:
+            self.overflow_count += 1
+            self.stats["overflows"] += 1
+            self.overflow_active = True
+            self.overflow_started_wall = now_wall
+            for p, st in self.states.items():
+                st["dirty_since"] = st["dirty_since"] or now_mono
+                st["last_event"] = now_mono - self.debounce
+                st["why"] = "overflow"
+
+    @staticmethod
+    def _discover_ignored_dirs(repo: str) -> set[str]:
+        try:
+            r = subprocess.run(
+                ["git", "--no-optional-locks", "-C", repo, "-c", "core.fsmonitor=false",
+                 "ls-files", "-o", "-i", "--exclude-standard", "--directory", "-z"],
+                capture_output=True, timeout=90,
+            )
+            if r.returncode != 0:
+                return set()
+            return {
+                os.path.normpath(os.path.join(repo, os.fsdecode(e)))
+                for e in r.stdout.split(b"\0") if e.endswith(b"/")
+            }
+        except Exception:
+            return set()
+
+    @staticmethod
+    def _discover_linked_worktrees(repo: str) -> set[str]:
+        out: set[str] = set()
+        try:
+            r = subprocess.run(
+                ["git", "--no-optional-locks", "-C", repo, "worktree", "list", "--porcelain", "-z"],
+                capture_output=True, timeout=15,
+            )
+            if r.returncode != 0:
+                return out
+            repo_real = os.path.realpath(repo)
+            for token in r.stdout.split(b"\0"):
+                if token.startswith(b"worktree "):
+                    wt = os.fsdecode(token[9:])
+                    if os.path.isdir(wt) and os.path.realpath(wt) != repo_real:
+                        out.add(os.path.normpath(wt))
+        except Exception:
+            pass
+        return out
+
+    def _watch_ignored_tree(self, repo: str, start: str) -> None:
+        self._add_watch(repo, start, "ign")
+        base_name = os.path.basename(start)
+        if base_name in self._HEAVY_IGN_DIRS:
+            return
+        for dirpath, dirnames, _ in os.walk(start):
+            keep = []
+            for dn in dirnames:
+                if dn in self._HEAVY_IGN_DIRS:
+                    continue
+                if self.repo_ign_subdirs.get(repo, 0) >= self.ign_subdir_cap:
+                    continue
+                full = os.path.join(dirpath, dn)
+                if os.path.islink(full) or os.path.lexists(os.path.join(full, ".git")):
+                    continue
+                if self._add_watch(repo, full, "ign"):
+                    self.repo_ign_subdirs[repo] = self.repo_ign_subdirs.get(repo, 0) + 1
+                    keep.append(dn)
+            dirnames[:] = keep
+
+    def _walk_worktree(self, repo: str, start: str, ign: set[str], is_linked: bool = False) -> None:
+        kind = "wt_linked" if is_linked else "wt"
+        for dirpath, dirnames, _ in os.walk(start):
+            keep = []
+            for dn in dirnames:
+                full = os.path.normpath(os.path.join(dirpath, dn))
+                if dn == ".git" or os.path.islink(full) or os.path.lexists(os.path.join(full, ".git")):
+                    continue
+                if not is_linked and full in ign:
+                    self._watch_ignored_tree(repo, full)
+                    continue
+                keep.append(dn)
+            dirnames[:] = keep
+            if not self._add_watch(repo, dirpath, kind):
+                dirnames[:] = []
+
+    def _watch_repo(self, repo: str) -> None:
+        ign = self._discover_ignored_dirs(repo)
+        self.ignored_dirs_map[repo] = ign
+        self.ignore_memo.pop(repo, None)
+        gd = os.path.join(repo, ".git")
+        if os.path.isdir(gd):
+            self._add_watch(repo, gd, "git")
+            for sub in ("refs", "logs", "worktrees", "objects"):
+                base = os.path.join(gd, sub)
+                if os.path.isdir(base) and not os.path.islink(base):
+                    for dp, dirnames, _ in os.walk(base):
+                        dirnames[:] = [dn for dn in dirnames if not os.path.islink(os.path.join(dp, dn))]
+                        self._add_watch(repo, dp, "git")
+            for sub in ("info", "hooks"):
+                p = os.path.join(gd, sub)
+                if os.path.isdir(p) and not os.path.islink(p):
+                    self._add_watch(repo, p, "git")
+        elif os.path.isfile(gd):
+            # Linked or submodule .git pointer file: resolve gitdir
+            try:
+                txt = open(gd, "r", encoding="utf-8", errors="replace").read().strip()
+                if txt.startswith("gitdir:"):
+                    real_gd = os.path.normpath(os.path.join(repo, txt[7:].strip()))
+                    if os.path.isdir(real_gd):
+                        self._add_watch(repo, real_gd, "git")
+            except OSError:
+                pass
+        self._walk_worktree(repo, repo, ign, is_linked=False)
+        linked = self._discover_linked_worktrees(repo)
+        self.linked_worktrees[repo] = linked
+        for wt in linked:
+            self._walk_worktree(repo, wt, set(), is_linked=True)
+        self.stats["linked_worktrees_watched"] = sum(len(v) for v in self.linked_worktrees.values())
+
+    def _sync_linked_worktrees(self, repo: str) -> None:
+        cur = self._discover_linked_worktrees(repo)
+        prev = self.linked_worktrees.get(repo, set())
+        added = cur - prev
+        for wt in added:
+            self._walk_worktree(repo, wt, set(), is_linked=True)
+        self.linked_worktrees[repo] = cur
+        self.stats["linked_worktrees_watched"] = sum(len(v) for v in self.linked_worktrees.values())
+
+    def _name_ignored(self, repo: str, d: str, name: str, isdir: bool = False) -> bool:
+        try:
+            rel = os.path.relpath(os.path.join(d, name), repo)
+        except ValueError:
+            return False
+        if rel.startswith(".."):
+            return False
+        key = rel + ("/" if isdir else "")
+        memo = self.ignore_memo.setdefault(repo, {})
+        if key in memo:
+            return memo[key]
+        try:
+            r = subprocess.run(
+                ["git", "--no-optional-locks", "-C", repo, "check-ignore", "-q", "--", key],
+                capture_output=True, timeout=10,
+            )
+            res = (r.returncode == 0)
+        except Exception:
+            res = False
+        if len(memo) < 4096:
+            memo[key] = res
+        return res
+
+    def _schedule_ign_probe(self, repo: str, mask: int) -> None:
+        if mask & (self._IN_CREATE | self._IN_MOVED_TO | self._IN_DELETE | self._IN_MOVED_FROM | self._IN_DELETE_SELF | self._IN_MOVE_SELF):
+            with self._lock:
+                self.probe_due[repo] = time.monotonic() + self.debounce
+                self.stats["probes_scheduled"] += 1
+        else:
+            with self._lock:
+                self.stats["modify_only_filtered"] += 1
+
+    def _mark_dirty(self, repo: str, why: str = "event") -> None:
+        mono = time.monotonic()
+        with self._lock:
+            st = self.states.get(repo)
+            if st is None:
+                return
+            if st["dirty_since"] is None:
+                st["dirty_since"] = mono
+            st["last_event"] = mono
+            st["why"] = why
+
+    def _read_repo_fresh(self, repo: str) -> tuple[dict, float, float]:
+        t0 = time.time()
+        cfg = dict(self.app.config)
+        reader = getattr(self.app, "process_reader", None)
+        try:
+            if reader is not None:
+                res = reader.summary(repo, cfg, 60.0)
+                row = res["row"]
+                t1 = time.time()
+                return row, t0, t1
+            _FLEET_READ_LOCAL.deadline = time.monotonic() + 60.0
+            try:
+                row = repo_summary(repo, cfg)
+            finally:
+                try:
+                    del _FLEET_READ_LOCAL.deadline
+                except AttributeError:
+                    pass
+        except Exception as exc:
+            row = {"path": repo, "name": os.path.basename(repo), "read_complete": False, "error": str(exc)}
+        return row, t0, time.time()
+
+    def _refresh_inventory(self) -> None:
+        try:
+            new_paths = self.app._discover()
+        except Exception as exc:
+            with self.app.lock:
+                self.app.inventory_error = f"Fleet discovery failed: {exc}"
+            return
+        with self._lock:
+            old_set = set(self.states.keys())
+            new_set = set(new_paths)
+            removed = old_set - new_set
+            added = new_set - old_set
+            for rp in removed:
+                self._remove_repo_watches(rp)
+                self.states.pop(rp, None)
+                self.probe_due.pop(rp, None)
+                self.ign_present.pop(rp, None)
+            now_mono = time.monotonic()
+            for ap in added:
+                self.states[ap] = {
+                    "dirty_since": now_mono,
+                    "last_event": now_mono - self.debounce,
+                    "inflight_since": None,
+                    "row": None,
+                    "read_started": None,
+                    "read_completed": None,
+                    "reads": 0,
+                    "why": "repo_added",
+                }
+            self.stats["inventory_refreshes"] += 1
+        for ap in added:
+            self._watch_repo(ap)
+        with self.app.lock:
+            self.app.repo_paths = list(new_paths)
+            self.app.inventory_error = None
+            for rp in removed:
+                self.app.rows.pop(rp, None)
+            self.app.rows_dirty = True
+
+    def _event_loop(self) -> None:
+        import select
+        import struct
+        hdr = struct.calcsize("iIII")
+        while not self._stop.is_set():
+            try:
+                r, _, _ = select.select([self._fd], [], [], 0.25)
+            except (OSError, ValueError):
+                break
+            if not r:
+                continue
+            try:
+                buf = os.read(self._fd, 1 << 20)
+            except BlockingIOError:
+                continue
+            except OSError:
+                break
+            i = 0
+            while i + hdr <= len(buf):
+                wd, mask, _cookie, ln = struct.unpack_from("iIII", buf, i)
+                name = buf[i + hdr:i + hdr + ln].split(b"\0", 1)[0].decode("utf-8", "replace")
+                i += hdr + ln
+                if mask & self._IN_Q_OVERFLOW:
+                    self.inject_overflow()
+                    continue
+                with self._lock:
+                    info = self.wd_map.get(wd)
+                if info is None:
+                    continue
+                owner, d, kind = info
+                if mask & self._IN_IGNORED:
+                    with self._lock:
+                        self.wd_map.pop(wd, None)
+                        if owner in self.repo_watches:
+                            self.repo_watches[owner].discard(wd)
+                    continue
+                if kind in ("root", "registry"):
+                    if kind == "registry" or (mask & (self._IN_CREATE | self._IN_DELETE | self._IN_MOVED_TO | self._IN_MOVED_FROM)):
+                        with self._lock:
+                            self._inventory_dirty_at = time.monotonic()
+                    continue
+                pred = self.drop_event_predicate
+                if pred is not None:
+                    try:
+                        if pred(owner, kind, name, mask):
+                            with self._lock:
+                                self.stats["events_dropped_by_hook"] += 1
+                            continue
+                    except Exception:
+                        pass
+                with self._lock:
+                    self.stats["events_total"] += 1
+                if name == ".gitignore" or (kind == "git" and name == "exclude"):
+                    self.ignore_memo.pop(owner, None)
+                if kind == "git" and (mask & self._IN_ISDIR) and (mask & (self._IN_CREATE | self._IN_MOVED_TO)) and name:
+                    full_git = os.path.join(d, name)
+                    if os.path.isdir(full_git) and not os.path.islink(full_git):
+                        for dp, dirnames, _ in os.walk(full_git):
+                            dirnames[:] = [dn for dn in dirnames if not os.path.islink(os.path.join(dp, dn))]
+                            self._add_watch(owner, dp, "git")
+                if kind == "git" and (name == "worktrees" or d.endswith("/worktrees") or "/worktrees/" in d):
+                    if mask & (self._IN_CREATE | self._IN_MOVED_TO | self._IN_DELETE | self._IN_MOVED_FROM):
+                        wt_meta = os.path.join(owner, ".git", "worktrees")
+                        if os.path.isdir(wt_meta):
+                            for dp, _, _ in os.walk(wt_meta):
+                                self._add_watch(owner, dp, "git")
+                        self._sync_linked_worktrees(owner)
+                if kind == "ign":
+                    if (mask & self._IN_ISDIR) and (mask & (self._IN_CREATE | self._IN_MOVED_TO)) and name:
+                        full = os.path.join(d, name)
+                        if name not in self._HEAVY_IGN_DIRS and not os.path.lexists(os.path.join(full, ".git")):
+                            if self.repo_ign_subdirs.get(owner, 0) < self.ign_subdir_cap:
+                                if self._add_watch(owner, full, "ign"):
+                                    self.repo_ign_subdirs[owner] = self.repo_ign_subdirs.get(owner, 0) + 1
+                    self._schedule_ign_probe(owner, mask)
+                    continue
+                if kind in ("wt", "wt_linked") and name:
+                    isdir = bool(mask & self._IN_ISDIR)
+                    full = os.path.join(d, name)
+                    if kind == "wt" and self._name_ignored(owner, d, name, isdir):
+                        if isdir and (mask & (self._IN_CREATE | self._IN_MOVED_TO)) and not os.path.lexists(os.path.join(full, ".git")):
+                            self._watch_ignored_tree(owner, full)
+                        self._schedule_ign_probe(owner, mask)
+                        continue
+                    if isdir and (mask & (self._IN_CREATE | self._IN_MOVED_TO)) and name != ".git" and not os.path.lexists(os.path.join(full, ".git")):
+                        self._walk_worktree(owner, full, self.ignored_dirs_map.get(owner, set()), is_linked=(kind == "wt_linked"))
+                self._mark_dirty(owner, why="event")
+
+    def _reader_loop(self) -> None:
+        while not self._stop.is_set():
+            self._stop.wait(0.05)
+            if self._stop.is_set():
+                break
+            now = time.monotonic()
+            todo = None
+            probe = None
+            with self._lock:
+                for p, st in self.states.items():
+                    if p in self.inflight:
+                        continue
+                    if st["dirty_since"] is not None and (now - st["last_event"] >= self.debounce or now - st["dirty_since"] >= self.max_latency):
+                        st["inflight_since"] = st["dirty_since"]
+                        st["dirty_since"] = None
+                        todo = (p, st.pop("why", "event"))
+                        break
+                if todo is None:
+                    for p, due in list(self.probe_due.items()):
+                        st = self.states.get(p)
+                        if st is None:
+                            self.probe_due.pop(p, None)
+                            continue
+                        if due <= now and st["dirty_since"] is None and p not in self.inflight:
+                            st["inflight_since"] = due - self.debounce
+                            self.probe_due.pop(p, None)
+                            probe = p
+                            self.inflight.add(p)
+                            break
+                if todo is None and probe is None:
+                    wall_now = time.time()
+                    cands = [
+                        (st["read_started"] or 0.0, p)
+                        for p, st in self.states.items()
+                        if st["dirty_since"] is None and p not in self.inflight
+                    ]
+                    if cands:
+                        oldest_ts, oldest_p = min(cands)
+                        overdue = (wall_now - oldest_ts) >= self.reconcile_cycle
+                        if overdue or now >= self._next_reconcile:
+                            step = self.reconcile_cycle / max(1, len(self.states))
+                            self._next_reconcile = now + (0.2 if overdue else step)
+                            todo = (oldest_p, "reconcile")
+                if todo is not None:
+                    self.inflight.add(todo[0])
+
+            if probe is not None:
+                try:
+                    present = bool(GitRepo(probe).ignored_entries())
+                except Exception:
+                    present = None
+                with self._lock:
+                    self.inflight.discard(probe)
+                    st = self.states.get(probe)
+                    if st is not None:
+                        st["inflight_since"] = None
+                        self.stats["probes_run"] += 1
+                        known = self.ign_present.get(probe)
+                        if present is None or known is None or present != known:
+                            self.stats["presence_flips"] += 1
+                            st["dirty_since"] = st["dirty_since"] or time.monotonic()
+                            st["last_event"] = time.monotonic() - self.debounce
+                            st["why"] = "ignored_presence"
+                continue
+
+            if todo is not None:
+                p, why = todo
+                row, t0, t1 = self._read_repo_fresh(p)
+                if row.get("read_complete") is not True or row.get("error"):
+                    row = _invalidate_fleet_row(row, row.get("error") or "Repository inventory incomplete")
+                    row["observation_basis"] = "error"
+                with self._lock:
+                    self.inflight.discard(p)
+                    st = self.states.get(p)
+                    if st is not None:
+                        st["inflight_since"] = None
+                        st["row"] = row
+                        st["read_started"] = t0
+                        st["read_completed"] = t1
+                        st["reads"] += 1
+                        self.ign_present[p] = self._row_has_ignored(row)
+                        self.stats["reads_total"] += 1
+                        self.stats["reads_by_reason"][why] = self.stats["reads_by_reason"].get(why, 0) + 1
+                        if self.overflow_active and all(
+                            (s["read_started"] or 0.0) >= self.overflow_started_wall
+                            for s in self.states.values()
+                        ):
+                            self.overflow_active = False
+                with self.app.lock:
+                    if p in self.app.repo_paths:
+                        self.app.rows[p] = dict(row)
+                        self.app.rows_dirty = True
+                if row.get("read_complete") is True:
+                    expected_wt = int(row.get("extra_worktree_count") or 0)
+                    if expected_wt != len(self.linked_worktrees.get(p, ())):
+                        self._sync_linked_worktrees(p)
+
+    def _rel_refresh_pass(self) -> int:
+        import copy
+        changed = 0
+        with self._lock:
+            paths = list(self.states.keys())
+        for p in paths:
+            if self._stop.is_set():
+                break
+            with self._lock:
+                st = self.states.get(p)
+                if not st or not st["row"] or st["dirty_since"] is not None or p in self.inflight:
+                    continue
+                if time.time() - (st["read_completed"] or 0.0) < self.rel_period:
+                    continue
+                row0 = st["row"]
+            try:
+                repo = GitRepo(p)
+                lc = repo.last_commit()
+                br = repo.branches()
+            except Exception:
+                continue
+            with self._lock:
+                st = self.states.get(p)
+                if not st or st["row"] is not row0:
+                    continue
+                row = copy.deepcopy(row0)
+                n = 0
+                miss = 0
+                cur = row.get("last_commit")
+                if isinstance(cur, dict) and lc:
+                    if cur.get("hash") == lc.get("hash"):
+                        if cur.get("when") != lc.get("when"):
+                            cur["when"] = lc["when"]
+                            n += 1
+                    else:
+                        miss += 1
+                bm = {(b.get("name"), b.get("oid")): b.get("last_commit_rel") for b in (br or [])}
+
+                def _walk(o):
+                    nonlocal n, miss
+                    if isinstance(o, dict):
+                        if "last_commit_rel" in o and "name" in o:
+                            k = (o.get("name"), o.get("oid"))
+                            if k in bm:
+                                if o["last_commit_rel"] != bm[k]:
+                                    o["last_commit_rel"] = bm[k]
+                                    n += 1
+                            else:
+                                miss += 1
+                        for v in o.values():
+                            _walk(v)
+                    elif isinstance(o, list):
+                        for v in o:
+                            _walk(v)
+
+                _walk(row)
+                if miss:
+                    st["dirty_since"] = st["dirty_since"] or time.monotonic()
+                    st["last_event"] = time.monotonic() - self.debounce
+                    st["why"] = "relative_refresh_mismatch"
+                elif n:
+                    st["row"] = row
+                    self.stats["rel_fields_updated"] += n
+                    changed += 1
+        with self._lock:
+            self.stats["rel_passes"] += 1
+        return changed
+
+    def _rel_loop(self) -> None:
+        while not self._stop.wait(self.rel_period):
+            try:
+                self._rel_refresh_pass()
+            except Exception:
+                pass
+
+    def _build_stamped_rows(self, paths: list[str]) -> list[dict]:
+        now = time.time()
+        mono = time.monotonic()
+        rows: list[dict] = []
+        with self._lock:
+            for p in paths:
+                st = self.states.get(p)
+                if st is None or st["row"] is None:
+                    r = {
+                        "path": p, "name": os.path.basename(p),
+                        "read_complete": False, "error": "Initial inspection pending",
+                        "last_read_at": None, "last_checked_at": None,
+                        "observation_basis": "initial",
+                    }
+                    rows.append(r)
+                    continue
+                r = dict(st["row"])
+                r["last_read_at"] = self._iso(st["read_started"])
+                pend = [
+                    x for x in (
+                        st["dirty_since"],
+                        st.get("inflight_since"),
+                        (self.probe_due[p] - self.debounce) if p in self.probe_due else None,
+                    ) if x is not None
+                ]
+                if self.watch_errors.get(p, 0) > 0:
+                    # Edge case (d): watch-error rows mark honest unknown (never falsely fresh ALLOW)
+                    r = _invalidate_fleet_row(r, "Repository watch error; current state is unknown")
+                    r["last_read_at"] = self._iso(st["read_started"])
+                    r["last_checked_at"] = r["last_read_at"]
+                    r["observation_basis"] = "watch_unhealthy"
+                elif self.overflow_active:
+                    r["last_checked_at"] = r["last_read_at"]
+                    r["observation_basis"] = "watch_overflow_recovering"
+                elif not pend and self.watch_healthy(p):
+                    r["last_checked_at"] = self._iso(now)
+                    r["observation_basis"] = "watched_unchanged"
+                elif self.watch_healthy(p):
+                    first_change = now - (mono - min(pend))
+                    stamp = max(first_change, st["read_started"] or 0.0)
+                    r["last_checked_at"] = self._iso(stamp)
+                    r["observation_basis"] = "change_pending"
+                else:
+                    r["last_checked_at"] = r["last_read_at"]
+                    r["observation_basis"] = "watch_unhealthy"
+                rows.append(r)
+        return rows
+
+    def stamp_state(self, state: dict) -> dict:
+        """Apply live watch-attested check stamps onto an in-memory fleet state for HTTP /api/fleet."""
+        paths = [r.get("path") for r in state.get("repos", []) if r.get("path")]
+        if not paths:
+            return state
+        stamped = self._build_stamped_rows(paths)
+        by_path = {r["path"]: r for r in stamped}
+        new_rows = []
+        for orig in state.get("repos", []):
+            st_row = by_path.get(orig.get("path"))
+            if st_row is None:
+                new_rows.append(orig)
+            else:
+                merged = dict(st_row)
+                for k, v in orig.items():
+                    if k not in merged:
+                        merged[k] = v
+                new_rows.append(merged)
+        state = dict(state)
+        state["repos"] = new_rows
+        for source, target in (("last_read_at", "oldest_full_read_at"), ("last_checked_at", "oldest_check_at")):
+            stamps = [r.get(source) for r in new_rows]
+            state[target] = min(stamps) if stamps and all(stamps) else None
+        state["event_scheduler"] = self.snapshot_stats()
+        return state
+
+    def snapshot_stats(self) -> dict:
+        with self._lock:
+            return {
+                "mode": "events",
+                "watches_total": len(self.wd_map),
+                "repos_watched": len(self.states),
+                "watch_error_repos": {k: v for k, v in self.watch_errors.items() if v > 0},
+                "overflow_active": self.overflow_active,
+                "overflow_count": self.overflow_count,
+                "reconcile_cycle_seconds": self.reconcile_cycle,
+                "debounce_seconds": self.debounce,
+                "stats": dict(self.stats),
+            }
+
+    def publish_once(self) -> dict:
+        with self.app.lock:
+            paths = list(self.app.repo_paths)
+        rows = self._build_stamped_rows(paths)
+        with self.app.lock:
+            for r in rows:
+                if r.get("path") in paths:
+                    self.app.rows[r["path"]] = r
+            state = self.app._assemble(paths)
+            for source, target in (("last_read_at", "oldest_full_read_at"), ("last_checked_at", "oldest_check_at")):
+                stamps = [r.get(source) for r in rows]
+                state[target] = min(stamps) if stamps and all(stamps) else None
+            state["event_scheduler"] = self.snapshot_stats()
+            self.app.state = state
+
+        now_mono = time.monotonic()
+        should_write = True
+        reason = "events_tick"
+        if self.app.publish_on_change:
+            elapsed = now_mono - self.app._last_disk_publish_mono if self.app._last_disk_publish_mono > 0 else float("inf")
+            if self.app._last_disk_publish_mono == 0.0:
+                should_write = True
+                reason = "initial"
+            elif self.app._pending_substantive_write and elapsed >= self.app.publish_min_interval:
+                should_write = True
+                reason = "substantive_change"
+            elif elapsed >= self.app.publish_heartbeat:
+                should_write = True
+                reason = "heartbeat"
+            else:
+                should_write = False
+                self.app.publish_stats["skipped_unchanged"] += 1
+
+        if should_write:
+            hb_iso = datetime.now(timezone.utc).isoformat()
+            with self.app.lock:
+                self.app._last_heartbeat_at = hb_iso
+                self.app._last_publish_reason = reason
+                self.app._last_disk_publish_mono = now_mono
+                if reason in ("initial", "substantive_change", "events_tick"):
+                    self.app._pending_substantive_write = False
+                    self.app.publish_stats["substantive_writes"] += 1
+                elif reason == "heartbeat":
+                    self.app.publish_stats["heartbeat_writes"] += 1
+                self.app.publish_stats["disk_writes"] += 1
+                state = dict(state)
+                state["content_revision"] = self.app._content_revision
+                state["heartbeat_at"] = hb_iso
+                state["publish_reason"] = reason
+                state["publish_stats"] = dict(self.app.publish_stats)
+                self.app.state = state
+            try:
+                atomic_write_text(
+                    os.path.join(self.app.outdir, "git-real-fleet.json"),
+                    json.dumps(state, indent=2) + "\n",
+                )
+                if not self.app.config.get("quick"):
+                    atomic_write_text(
+                        os.path.join(self.app.outdir, "git-real-fleet.html"),
+                        render_fleet_html(state, self.app.port, self.app.interval),
+                    )
+            except OSError as exc:
+                with self.app.lock:
+                    self.app.state = dict(
+                        self.app.state, read_complete=False,
+                        read_errors=[f"Fleet snapshot publication failed: {exc}"],
+                    )
+        return self.app.state
+
+    def _publisher_loop(self) -> None:
+        while not self._stop.is_set():
+            now_mono = time.monotonic()
+            need_inv = False
+            with self._lock:
+                if self._inventory_dirty_at is not None and now_mono - self._inventory_dirty_at >= self.debounce:
+                    self._inventory_dirty_at = None
+                    need_inv = True
+                elif now_mono - self._last_inventory_check >= self.inventory_period:
+                    need_inv = True
+            if need_inv:
+                self._last_inventory_check = now_mono
+                self._refresh_inventory()
+            try:
+                self.publish_once()
+            except Exception:
+                pass
+            self._stop.wait(self.publish_period)
+
+    def start(self) -> dict:
+        import concurrent.futures
+        paths = list(self.app.repo_paths)
+        with self._lock:
+            for p in paths:
+                self.states[p] = {
+                    "dirty_since": None, "last_event": None, "inflight_since": None,
+                    "row": None, "read_started": None, "read_completed": None, "reads": 0,
+                }
+        # Watch root directory (for new/removed repos) and registry file's parent dir
+        self._add_watch("__root__", self.app.root, "root")
+        if self.app.registry_file:
+            reg_dir = os.path.dirname(os.path.abspath(self.app.registry_file))
+            if os.path.isdir(reg_dir):
+                self._add_watch("__registry__", reg_dir, "registry")
+        for p in paths:
+            self._watch_repo(p)
+        # Start event loop BEFORE bootstrap read so events arriving during bootstrap are never missed
+        t_ev = threading.Thread(target=self._event_loop, daemon=True, name="gitreal-events-inotify")
+        t_ev.start()
+        self._threads.append(t_ev)
+
+        # Bootstrap: one parallel read of all repos (4 workers keeps RSS well below 626 MiB)
+        workers = min(4, max(1, len(paths)))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+            results = list(ex.map(self._read_repo_fresh, paths))
+        with self._lock:
+            for p, (row, t0, t1) in zip(paths, results):
+                if row.get("read_complete") is not True or row.get("error"):
+                    row = _invalidate_fleet_row(row, row.get("error") or "Repository inventory incomplete")
+                    row["observation_basis"] = "error"
+                st = self.states[p]
+                st["row"] = row
+                st["read_started"] = t0
+                st["read_completed"] = t1
+                st["reads"] += 1
+                self.ign_present[p] = self._row_has_ignored(row)
+                self.stats["reads_total"] += 1
+                self.stats["reads_by_reason"]["bootstrap"] = self.stats["reads_by_reason"].get("bootstrap", 0) + 1
+                if st["dirty_since"] is not None and st["last_event"] is not None and time.monotonic() - st["last_event"] > 5.0:
+                    st["dirty_since"] = None
+            self._last_inventory_check = time.monotonic()
+            step = self.reconcile_cycle / max(1, len(paths))
+            self._next_reconcile = time.monotonic() + step
+
+        self.app.event_engine = self
+        state = self.publish_once()
+
+        for i in range(self.readers):
+            tr = threading.Thread(target=self._reader_loop, daemon=True, name=f"gitreal-events-reader-{i}")
+            tr.start()
+            self._threads.append(tr)
+        for fn, name in ((self._rel_loop, "gitreal-events-rel"), (self._publisher_loop, "gitreal-events-pub")):
+            th = threading.Thread(target=fn, daemon=True, name=name)
+            th.start()
+            self._threads.append(th)
+        return state
+
+    def stop(self) -> None:
+        self._stop.set()
+        for th in self._threads:
+            th.join(timeout=2.0)
+        try:
+            os.close(self._fd)
+        except OSError:
+            pass
+
+
+_FLEET_ACCESS_MODULES = {}
+_FLEET_ACCESS_LOCK = threading.Lock()
+
+
+def _fleet_access_module():
+    """Load the paid add-on's access module from beside this file, never via sys.path.
+
+    The free core has no network client. Only an installed Fleet add-on brings
+    fleet_access.py; without the add-on nothing is imported and nothing is contacted.
+    """
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "fleet_access.py")
+    with _FLEET_ACCESS_LOCK:
+        if path not in _FLEET_ACCESS_MODULES:
+            if os.path.islink(path) or not os.path.isfile(path):
+                return None
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("gitreal_fleet_access", path)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            _FLEET_ACCESS_MODULES[path] = module
+        return _FLEET_ACCESS_MODULES[path]
+
+
+_FLEET_STATUS_SEEN = []
+
+
+def fleet_addon_status():
+    """(permitted, message) for the paid Fleet add-on; logs each change of state once."""
+    status = _fleet_addon_status()
+    with _FLEET_ACCESS_LOCK:
+        if _FLEET_STATUS_SEEN[-1:] != [status]:
+            _FLEET_STATUS_SEEN[:] = [status]
+            print("[gitreal] " + status[1], file=sys.stderr, flush=True)
+    return status
+
+
+def _fleet_addon_status():
+    """(permitted, message) for the paid Fleet add-on. Every failure keeps it closed."""
+    module = None
+    try:
+        module = _fleet_access_module()
+        if module is None:
+            return False, "Fleet add-on is incomplete (its access module is missing); serving the free fleet page."
+        module.guard().check()
+        message = getattr(module, "success_message", None)
+        return True, message() if callable(message) else "Fleet add-on: access verified."
+    except Exception as exc:
+        failure = getattr(module, "Failure", None)
+        if isinstance(failure, type) and isinstance(exc, failure):
+            return False, exc.public_message + " Serving the free fleet page."
+        return False, "Fleet add-on access could not be verified. Serving the free fleet page."
+
+
+def _fleet_health(state: dict):
+    """Check the current read and loaded code without rescanning or publishing."""
+    complete = state.get("read_complete") is True and not state.get("read_errors")
+    try:
+        with open(__file__, "rb") as source:
+            current = hashlib.sha256(source.read()).hexdigest() == ENGINE_SOURCE_SHA256
+    except OSError:
+        current = False
+    reason = "stale_source" if not current else (None if complete else "incomplete_read")
+    return (503 if reason else 200), {
+        "status": "degraded" if reason else "ok",
+        "reason": reason,
+        "read_complete": complete,
+        "runtime_pid": os.getpid(),
+        "engine_source_sha256": ENGINE_SOURCE_SHA256,
+    }
 
 
 def make_fleet_handler(app: "FleetApp"):
@@ -4297,14 +7053,68 @@ def make_fleet_handler(app: "FleetApp"):
         def log_message(self, *a):
             pass
 
-        def _send(self, code, body, ctype="application/json"):
+        def _send(self, code, body, ctype="application/json", headers=None):
             data = body.encode() if isinstance(body, str) else body
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            for key, value in (headers or {}).items():
+                self.send_header(key, value)
             self.end_headers()
             self.wfile.write(data)
+
+        def _static(self, rel):
+            # Only the installed fleet bundle is public. Resolve against its own
+            # mount, not the repository root: encoded traversal and escaping
+            # symlinks must never expose source, Git metadata or private kits.
+            if rel == "favicon.ico":
+                try:
+                    rel = getattr(_fleet_access_module(), "DASHBOARD_ICON", "")
+                except Exception:
+                    return False
+            if rel == "fleet.html":
+                mount_rel = ""
+            elif rel.startswith("app/"):
+                mount_rel = "app"
+            elif rel.startswith("assets/grid/"):
+                mount_rel = os.path.join("assets", "grid")
+            else:
+                return False
+            base = os.path.dirname(os.path.realpath(__file__))
+            mount = os.path.join(base, mount_rel) if mount_rel else base
+            try:
+                full = os.path.realpath(os.path.join(base, rel))
+            except (OSError, ValueError):
+                return False
+            if os.path.commonpath((full, mount)) != mount:
+                return False
+            types = {".html": "text/html; charset=utf-8",
+                     ".css": "text/css; charset=utf-8",
+                     ".mjs": "text/javascript; charset=utf-8",
+                     ".woff2": "font/woff2", ".png": "image/png",
+                     ".webp": "image/webp", ".txt": "text/plain; charset=utf-8"}
+            ctype = types.get(os.path.splitext(full)[1].lower())
+            if not ctype or not os.path.isfile(full):
+                return False
+            if not fleet_addon_status()[0]:
+                # Paid add-on locked (no, invalid, revoked or unverifiable access):
+                # behave exactly as if it were not installed. "/" falls back to the
+                # free built-in page; every add-on asset answers 404.
+                return False
+            try:
+                with open(full, "rb") as source:
+                    body = source.read()
+            except OSError:
+                return False
+            headers = None
+            if rel == "fleet.html":
+                headers = {"Content-Security-Policy": "default-src 'self'; connect-src 'self'; "
+                           "img-src 'self' data:; font-src 'self'; style-src 'self' 'unsafe-inline'; "
+                           "script-src 'self'; object-src 'none'; base-uri 'none'"}
+            self._send(200, body, ctype, headers)
+            return True
 
         def do_GET(self):
             port = self.server.server_port
@@ -4320,12 +7130,23 @@ def make_fleet_handler(app: "FleetApp"):
             if parsed.scheme or parsed.netloc:
                 self._send(404, json.dumps({"error": "not found"}))
             elif parsed.path in ("/", "/index.html"):
-                self._send(200, render_fleet_html(app.get_state(), port, app.interval), "text/html; charset=utf-8")
+                if not self._static("fleet.html"):
+                    # A standalone copy of gitreal.py still works without the
+                    # optional bundled UI, as do saved, self-contained snapshots.
+                    self._send(200, render_fleet_html(app.get_state(), port, app.interval), "text/html; charset=utf-8")
+            elif parsed.path == "/api/health":
+                code, health = _fleet_health(app.get_state())
+                self._send(code, json.dumps(health))
             elif parsed.path == "/api/fleet":
                 self._send(200, json.dumps(app.get_state()))
             elif parsed.path == "/api/repo":
                 path = urllib.parse.parse_qs(parsed.query).get("path", [""])[0]
                 self._send(200, json.dumps(app.repo_state(path)))
+            elif parsed.path == "/api/fleet-addon":
+                # No reason, credential or account data crosses the loopback boundary.
+                self._send(200, json.dumps({"active": fleet_addon_status()[0]}))
+            elif self._static(urllib.parse.unquote(parsed.path.lstrip("/"))):
+                pass
             else:
                 self._send(404, json.dumps({"error": "not found"}))
 
@@ -4335,6 +7156,29 @@ def make_fleet_handler(app: "FleetApp"):
 
 
 def run_fleet(args, root: str):
+    factory = globals().get("FleetProcessReader")
+    if args.once or factory is None:
+        return _run_fleet(args, root)
+    import signal
+    reader = None
+    previous = signal.getsignal(signal.SIGTERM)
+
+    def terminate(signum, frame):
+        raise KeyboardInterrupt
+
+    try:
+        signal.signal(signal.SIGTERM, terminate)
+        reader = factory()
+        return _run_fleet(args, root, reader)
+    except KeyboardInterrupt:
+        print("\n[gitreal] fleet stopped.")
+    finally:
+        if reader is not None:
+            reader.close()
+        signal.signal(signal.SIGTERM, previous)
+
+
+def _run_fleet(args, root: str, process_reader=None):
     pinned = []
     registry_paths = None
     repos_file = getattr(args, "repos_file", None)
@@ -4349,9 +7193,23 @@ def run_fleet(args, root: str):
             pin_file = os.path.join(root, OUTPUT_DIRNAME, "fleet.json")
             if os.path.lexists(pin_file):
                 pinned = load_registry_repo_paths(pin_file, relative_root=root)
-        app = FleetApp(root, args.port, args.interval, pinned=pinned, registry_paths=registry_paths)
+        use_events = bool(getattr(args, "events", False)) and not bool(getattr(args, "once", False))
+        app = FleetApp(
+            root, args.port, args.interval, pinned=pinned, registry_paths=registry_paths,
+            registry_file=repos_file,
+            publish_on_change=getattr(args, "publish_on_change", False),
+            publish_heartbeat=getattr(args, "publish_heartbeat", 300.0),
+            publish_min_interval=getattr(args, "publish_min_interval", 10.0),
+            outdir=getattr(args, "outdir", None),
+        )
         app.config.update(quick=getattr(args, "quick", False))
-        app.rescan()
+        if not args.once:
+            app.summary_cache = FleetSummaryCache(root)
+            app.process_reader = process_reader
+            if process_reader is not None:
+                app.summary_cache.summary_runner = process_reader.summary
+        if not use_events:
+            app.rescan()
     except (OSError, ValueError) as exc:
         print(f"[gitreal] fleet input/refresh failed: {exc}", file=sys.stderr)
         sys.exit(2)
@@ -4382,17 +7240,32 @@ def run_fleet(args, root: str):
     httpd = None
 
     def loop():
+        # Start checks on a fixed cadence; a slow scan consumes the wait instead
+        # of adding its full duration to the configured interval.
+        period = max(0.05, min(10.0, args.interval / 3))
+        next_check = time.monotonic() + period
         while not stop_event.is_set():
-            stop_event.wait(max(3, args.interval))
+            stop_event.wait(max(0, next_check - time.monotonic()))
             if not stop_event.is_set():
-                app.rescan()
+                next_check = time.monotonic() + period
+                app.rescan(wait=False)
+    event_engine = None
     try:
-        worker = threading.Thread(target=loop, daemon=True)
-        worker.start()
+        if use_events:
+            event_engine = FleetEventEngine(
+                app,
+                debounce=getattr(args, "events_debounce", 1.5),
+                max_latency=getattr(args, "events_max_latency", 10.0),
+                reconcile_cycle=getattr(args, "reconcile_cycle", 720.0),
+            )
+            event_engine.start()
+        else:
+            worker = threading.Thread(target=loop, daemon=True)
+            worker.start()
         if not args.no_server:
             try:
-                httpd = ThreadingHTTPServer(("127.0.0.1", args.port), make_fleet_handler(app))
-                print(f"  dashboard: http://127.0.0.1:{httpd.server_port}")
+                httpd = ThreadingHTTPServer((FLEET_BIND_HOST, args.port), make_fleet_handler(app))
+                print(f"  dashboard: http://{FLEET_BIND_HOST}:{httpd.server_port}")
             except OSError as e:
                 print(f"  [!] could not bind port {args.port}: {e}")
         print("  (Ctrl+C to stop)\n")
@@ -4405,6 +7278,11 @@ def run_fleet(args, root: str):
         print("\n[gitreal] fleet stopped.")
     finally:
         stop_event.set()
+        if event_engine is not None:
+            try:
+                event_engine.stop()
+            except Exception:
+                pass
         if worker is not None:
             try:
                 worker.join(timeout=2)
@@ -4571,10 +7449,18 @@ def wire_agents(root: str) -> dict:
 # ----------------------------------------------------------------------------
 def main():
     ap = argparse.ArgumentParser(prog="gitreal", description="GIT_REAL - git situational awareness for humans and agents.")
-    ap.add_argument("path", nargs="?", default=".", help="folder to watch (default: current dir)")
+    ap.add_argument("path", nargs="?", default=None, help="folder to watch (default: current dir for diagnostics)")
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     ap.add_argument("--interval", type=float, default=DEFAULT_INTERVAL)
     ap.add_argument("--poll", action="store_true", help="force polling watcher (use on /mnt/c or network drives)")
+    ap.add_argument("--publish-on-change", action="store_true", help="write fleet JSON/HTML only on substantive change or heartbeat")
+    ap.add_argument("--publish-heartbeat", type=float, default=300.0, help="heartbeat disk publish interval in seconds for --publish-on-change")
+    ap.add_argument("--publish-min-interval", type=float, default=10.0, help="minimum seconds between disk writes for --publish-on-change")
+    ap.add_argument("--events", action="store_true", help="FLEET mode: opt-in event-driven (inotify + rolling reconcile) scheduler")
+    ap.add_argument("--outdir", default=None, help="FLEET mode: override output directory for git-real-fleet.json/.html")
+    ap.add_argument("--reconcile-cycle", type=float, default=720.0, help="FLEET --events: full-fleet rolling reconcile cycle in seconds")
+    ap.add_argument("--events-debounce", type=float, default=1.5, help="FLEET --events: per-repo event debounce seconds")
+    ap.add_argument("--events-max-latency", type=float, default=10.0, help="FLEET --events: max event coalescing latency seconds")
     ap.add_argument("--no-server", action="store_true", help="write files only, no dashboard server")
     ap.add_argument("--once", action="store_true", help="generate output once and exit")
     ap.add_argument("--quick", action="store_true", help="inventory only; defer deep stash and push-weight telemetry")
@@ -4619,7 +7505,13 @@ def main():
     if args.all and (args.json_output or args.operation or args.target):
         ap.error("--json and operation checks require one explicit repository")
 
-    root = os.path.abspath(os.path.expanduser(args.path))
+    if args.path is not None and not args.path.strip():
+        ap.error("path cannot be empty or whitespace")
+    if args.path is None and args.operation:
+        ap.error("--operation requires an explicit repository path")
+    if args.operation in REF_ACTIONS and not (args.request_id or "").strip():
+        ap.error("ref checks require a fresh --request-id")
+    root = os.path.abspath(os.path.expanduser(args.path or "."))
     if not os.path.isdir(root):
         print(f"[gitreal] not a directory: {root}", file=sys.stderr)
         sys.exit(1)
@@ -4646,6 +7538,7 @@ def main():
             state = stage_paths_state(root, args.stage_path, quick=args.quick, request_id=args.request_id)
         else:
             state = build_state(GitRepo(root), {"quick": args.quick, "request_id": args.request_id,
+                                                "path_defaulted": args.path is None,
                                                 "operation": args.operation, "target": args.target,
                                                 "expected_binding": args.expect_binding})
             if args.operation and "requested_action" not in state:
@@ -4661,6 +7554,7 @@ def main():
 
     app = App(root, args.port, args.interval)
     app.config.update(quick=args.quick, request_id=args.request_id, operation=args.operation,
+                      path_defaulted=args.path is None,
                       target=args.target, expected_binding=args.expect_binding)
 
     if args.init and not app.repo.is_repo():

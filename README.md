@@ -176,7 +176,8 @@ The FLEET wall shows every repo as a card with its safe-commit and safe-discard 
 | `drop_stash` | One selected `stash@{N}` | Canonical stash ancestry and exact saved index, worktree, and untracked deltas durably present in the retained current branch. Working-tree presence alone is insufficient. |
 
 The engine also provides exact `stage_paths`, `maintain_objects`, `create_branch`,
-`switch_branch`, `fast_forward`, `delete_branch`, and `push_origin` assessments.
+`switch_branch`, `fast_forward`, `delete_branch`, `retire_branch`, `push_origin`
+and `push_origin_initial` assessments.
 These require their own request and input evidence; the six basic rows above are
 not a substitute for their exact contract. Use `python gitreal.py --help` and read
 the returned operation, reasons and binding fields. No assessed action is executed
@@ -232,11 +233,46 @@ All-local-ref coverage can include **retained archive tags or backup history**,
 not just new commits awaiting delivery. Preserve and classify those refs; never
 push archived history or delete its only reference merely to make a counter zero.
 
+## Revision notes for v1.3.1 · schema 2
+
+These changes share the previous revision’s version label. Compare both Python
+files with the distribution you installed before trusting a running reader.
+
+- A branch check needs an explicit repository, a full target such as
+  `refs/heads/topic` and a fresh `--request-id`. Match the returned request,
+  root, action, target and publication. Recheck after changes. The optional
+  `--expect-binding` rejects a changed input set.
+- `retire_branch` separates commits missing from main from uncommitted work
+  in a linked working tree. It never creates a backup or removes a branch.
+  Keep the branch until you have independently restored and verified a complete
+  recovery copy, including its reflog, index and working files.
+- `push_origin_initial` assesses a first nonforcing attempt when the local
+  `origin/main` tracking reference is absent. It neither contacts the remote
+  nor establishes that it is empty. The ordinary `push_origin` check still
+  requires the tracking reference.
+- Reference checks cover up to 200,000 working entries and stop on incomplete
+  evidence. A file named `target` is distinct from a directory called `target/`.
+  Reviewed paths listed in an already committed `.gitreal-reviewed-artifacts`
+  are review notes. Use one exact repository-relative path per line, with a
+  trailing slash for a directory. A staged exception cannot approve itself.
+- The free multi-repository wall runs offline. A loopback `GET /api/health`
+  returns 200 for a complete read on current source, or 503 for stale source or
+  an incomplete read. A page that opens can still be showing old information.
+  The free download contains no premium dashboard or account credentials.
+
 ## Agent integration (MCP)
 
 The [agent hook](#the-fix-your-agents-read-the-verdict-not-you) above works straight from the JSON file - no server needed. For agents that prefer to **call** the check live mid-task ("checking GIT_REAL before I touch this tree"), GIT_REAL also ships an MCP server for Claude Code, Codex, or any MCP client - the same verdict, exposed as tools.
 
 Tools exposed: `is_safe_to_commit`, `is_safe_to_discard`, `git_real_status`, `git_real_fleet`, `gitignore_add`.
+
+Pass the intended repository as `path`, or use `root` for the fleet. Only an
+explicit repository can be assessed or have an ignore rule appended. A plain
+status without a path is diagnostic only. The adapter refuses unknown keys,
+blank arguments and non-string values. Strings like `"null"` are literal names.
+A branch or push check via `git_real_status` also needs a fresh `request_id`
+and exact `target`. A missing ID leaves no approvals. Check the matching
+`requested_action` and use `expected_binding` to detect changes between reads.
 
 `git_real_status` returns schema/publication metadata, read completeness, actual
 conflicts, exact local `main`/`origin/main` equality, worktrees, hidden-index count,
@@ -245,7 +281,7 @@ actions and a local closeout summary. Incomplete counts are `null`, not zero.
 it returns `DO_NOT_DISCARD`, even for a clean repository.
 
 ```bash
-pip install mcp          # the MCP SDK (only needed for the MCP server, not the dashboard)
+python -m pip install -r requirements-mcp.txt   # optional, for the agent connection
 ```
 
 **Claude Code** (run from where `gitreal_mcp.py` lives, use the absolute path):

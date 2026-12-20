@@ -92,6 +92,8 @@ cd dmr_git_real</code></pre>
   </ul>
   <p>These are assessments, not execution commands. Other operation contracts are
     described in <a href="./README.md">README.md</a>. For an existing MCP client,
+    pass the repository path explicitly. A status with no path is only a diagnostic.
+    Use a new <code>request_id</code> and exact branch target for each branch check.
     <code>is_safe_to_commit(path)</code> returns the action fields directly;
     <code>git_real_status(path)</code> returns repository state. Use
     <a href="./AGENT_SETUP.md">AGENT_SETUP.md</a> for the interface differences.</p>

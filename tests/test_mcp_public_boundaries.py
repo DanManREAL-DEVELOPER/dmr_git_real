@@ -98,6 +98,20 @@ def load_adapter(backend, sdk_modules=None):
     return module
 
 
+class LegacyManager:
+    """Registration-only fixture for SDKs with no annotations keyword."""
+
+    def __init__(self):
+        self.tools = []
+
+    def register(self, fn):
+        self.tools.append(types.SimpleNamespace(name=fn.__name__, parameters={}))
+        return fn
+
+    def list_tools(self):
+        return self.tools
+
+
 class PublicBoundaries(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="public-mcp-fixture-")
@@ -271,30 +285,31 @@ class PublicBoundaries(unittest.TestCase):
     def test_legacy_sdk_without_annotations_still_registers(self):
         class LegacyMCP:
             def __init__(self, name):
-                self.names = []
+                self._tool_manager = LegacyManager()
             def tool(self):
-                def register(fn):
-                    self.names.append(fn.__name__)
-                    return fn
-                return register
+                return self._tool_manager.register
         fast = types.ModuleType("mcp.server.fastmcp")
         fast.FastMCP = LegacyMCP
         legacy_types = types.ModuleType("mcp.types")
         adapter = load_adapter(self.backend, {"mcp.server.fastmcp": fast, "mcp.types": legacy_types})
         self.assertTrue(adapter._HAVE_MCP)
-        self.assertEqual(len(adapter.mcp.names), 5)
+        tools = adapter.mcp._tool_manager.list_tools()
+        self.assertEqual(len(tools), 5)
+        self.assertTrue(all(t.parameters["additionalProperties"] is False for t in tools))
 
     def test_sdk_annotation_type_without_keyword_still_registers(self):
         class LegacyMCP:
             def __init__(self, name):
-                self.names = []
+                self._tool_manager = LegacyManager()
             def tool(self):
-                return lambda fn: self.names.append(fn.__name__) or fn
+                return self._tool_manager.register
         fast = types.ModuleType("mcp.server.fastmcp")
         fast.FastMCP = LegacyMCP
         adapter = load_adapter(self.backend, {"mcp.server.fastmcp": fast})
         self.assertTrue(adapter._HAVE_MCP)
-        self.assertEqual(len(adapter.mcp.names), 5)
+        tools = adapter.mcp._tool_manager.list_tools()
+        self.assertEqual(len(tools), 5)
+        self.assertTrue(all(t.parameters["additionalProperties"] is False for t in tools))
 
 
 if __name__ == "__main__":

@@ -72,6 +72,10 @@ Require an object for `requested_action`, an actual boolean `safe`, and evidence
 bound to the intended root, HEAD, index fingerprint and publication identity.
 The user's authorization and this preservation verdict are separate requirements.
 
+For agent calls, give the repository as <code>path</code>. A default status grants
+no approval. For branch or push checks include the exact target and a fresh
+<code>request_id</code>, then match the root, request and action.
+
 Review the exact staged paths and commit with an honest message. The returned
 decision does not cover `git commit -a`, amend, path arguments, or a later
 changed index.

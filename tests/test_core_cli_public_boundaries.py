@@ -88,6 +88,8 @@ class PublicCoreCliBoundaries(unittest.TestCase):
             def operation_markers(self):return self.record('operation_markers',{'index_locked':False,'active_operations':[],'merge_parents':[]})
             def refs_inventory(self):return self.record('refs_inventory',{'refs/heads/main':OID,'refs/remotes/origin/main':OID})
             def object_storage(self):return self.record('object_storage',owner.storage)
+            def branch_retirement(self):
+                return self.record('branch_retirement',{'complete':True,'pending':'absent','receipt_count':0})
             def stash_details(self):return self.record('stash_details',[])
             def pack_size_bytes(self):return self.record('pack_size_bytes',0)
             def largest_tracked_blobs(self,count):return self.record('largest_tracked_blobs',[])

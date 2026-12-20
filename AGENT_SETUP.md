@@ -129,6 +129,15 @@ covers future state after another writer changes the repository.
 
 ## Using an existing MCP connection
 
+Always supply the intended repository as `path`. Omitting it makes status
+diagnostic only and blocks operation checks and ignore edits. Unknown keys,
+blank strings and JSON null are refused. For a branch check, send
+`git_real_status` the exact `operation` and `target` (such as `refs/heads/topic`),
+plus a new `request_id`. For CLI equivalents use `--request-id`. Match the
+root, request, publication and exact action. Recheck the returned input binding
+before acting. Retirement and initial push are assessments only. Neither a
+backup nor an empty remote can be assumed.
+
 If an MCP client is already configured, `git_real_status(path)` supplies fresh
 schema-2 state. `is_safe_to_commit(path)` returns the commit verdict directly:
 `operation`, `safe`, `decision`, root and binding fields are at the top level,

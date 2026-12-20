@@ -42,6 +42,39 @@ def _abs(path: str) -> str:
     return os.path.abspath(os.path.expanduser(path or "."))
 
 
+_PATH_REQUIRED = ("An explicit repository path is required for this tool; "
+                  "no Git inspection ran. Pass path=<absolute repository root>.")
+_DEFAULTED_PATH_REASON = ("path was not supplied; this diagnostic read of the server's working "
+                          "directory cannot authorize any operation. Pass an explicit path.")
+
+
+def _explicit_path(path) -> bool:
+    return isinstance(path, str) and bool(path.strip())
+
+
+def _withhold_authorization(result: dict) -> dict:
+    """A read of an implied repository is diagnostic only: no entry may carry ALLOW."""
+    def block(action):
+        if isinstance(action, dict):
+            action.update(safe=False, decision="BLOCK",
+                          reasons=[_DEFAULTED_PATH_REASON, *[r for r in action.get("reasons", [])
+                                                              if r != _DEFAULTED_PATH_REASON]])
+        return action
+    for action in (result.get("actions") or {}).values():
+        block(action)
+    if "requested_action" in result:
+        block(result["requested_action"])
+    result["path_defaulted"] = True
+    return result
+
+
+def _path_refusal(operation) -> dict:
+    return {"operation": operation, "safe": False, "decision": "BLOCK", "reasons": [_PATH_REQUIRED],
+            "schema_version": gitreal.SCHEMA_VERSION, "generated_at": None, "read_complete": False,
+            "read_errors": [_PATH_REQUIRED], "path": None, "path_defaulted": True,
+            "verdict": "NOT APPROVED", "recommendation": "BLOCK"}
+
+
 def _adapter_current() -> bool:
     try:
         with open(__file__, "rb") as source:
@@ -68,9 +101,29 @@ def _state(path: str, config: dict | None = None) -> dict:
 # ---------------------------------------------------------------------------
 # plain logic (independently testable, no MCP required)
 # ---------------------------------------------------------------------------
-def get_status(path: str = ".", operation: str | None = None, target: str | None = None,
+def get_status(path: str = "", operation: str | None = None, target: str | None = None,
                request_id: str | None = None, expected_binding: str | None = None) -> dict:
     assessment_requested = operation is not None or target is not None or expected_binding is not None
+    if not isinstance(path, str) or not path.strip():
+        if assessment_requested:
+            return {"schema_version": gitreal.SCHEMA_VERSION, "root": None, "read_complete": False,
+                    "read_errors": [_PATH_REQUIRED], "request_id": request_id,
+                    "publication_id": None, "path_defaulted": True}
+        return _withhold_authorization(get_status(".", request_id=request_id))
+    if assessment_requested and not (isinstance(request_id, str) and request_id.strip()):
+        # A gate question without a fresh request_id gets an error and nothing
+        # else. The older answer was a full status document: its requested_action
+        # said BLOCK, but its "actions" list held ALLOW entries for other
+        # operations, and a caller that searched the whole text for ALLOW read a
+        # permission that was never given.
+        return {"schema_version": gitreal.SCHEMA_VERSION, "root": _abs(path), "is_repo": None,
+                "path": _abs(path), "generated_at": None, "read_complete": False,
+                "error": "REQUEST_ID_REQUIRED",
+                "read_errors": ["A gated operation check needs a fresh request_id. No Git inspection ran "
+                                "and this answer permits nothing. Call again with request_id set to a new value."],
+                "request_id": None, "publication_id": None, "status": {},
+                "requested_action": {"operation": operation, "target": target, "safe": False,
+                                     "decision": "BLOCK", "reasons": ["request_id is missing"]}}
     if assessment_requested and operation not in gitreal.REF_ACTIONS:
         # Invalid optional assessment inputs must not fall through to ordinary
         # status, which can invoke a configured clean/process filter.
@@ -107,6 +160,7 @@ def get_status(path: str = ".", operation: str | None = None, target: str | None
         "read_complete": s["read_complete"], "read_errors": s["read_errors"],
         "root": s["root"], "status": st, "scores": sc, "actions": s["actions"],
         "object_storage": s["object_storage"],
+        "branch_retirement": s.get("branch_retirement"),
         "elapsed_ms": s["elapsed_ms"], "closeout": s["closeout"],
         "main_equals_origin_main": s["main_equals_origin_main"],
         "main_oid": s["main_oid"], "origin_main_oid": s["origin_main_oid"],
@@ -168,7 +222,9 @@ def get_status(path: str = ".", operation: str | None = None, target: str | None
     }
 
 
-def check_commit(path: str = ".") -> dict:
+def check_commit(path: str = "") -> dict:
+    if not _explicit_path(path):
+        return _path_refusal("commit_index")
     s = _state(path)
     sc = s.get("scores", {})
     pct = sc.get("safe_commit")
@@ -184,7 +240,9 @@ def check_commit(path: str = ".") -> dict:
     }
 
 
-def check_discard(path: str = ".", operation: str | None = None, target: str | None = None) -> dict:
+def check_discard(path: str = "", operation: str | None = None, target: str | None = None) -> dict:
+    if not _explicit_path(path):
+        return _path_refusal(operation)
     discard_operations = ("discard_tracked", "clean_untracked", "clean_ignored", "reset_hard", "drop_stash")
     needs_target = operation in ("reset_hard", "drop_stash")
     valid_target = (isinstance(target, str) and bool(target.strip())) if needs_target else target is None
@@ -229,10 +287,17 @@ def get_fleet(root: str = ".") -> dict:
             return incomplete("Fleet registry is not a regular readable file; no discovery fallback ran.")
         try:
             registry_paths = gitreal.load_registry_repo_paths(projection)
-            info = gitreal.registry_fleet_paths(r, registry_paths)
-            paths = list(info.get("present") or [])
         except (OSError, ValueError):
             return incomplete("Fleet registry is unreadable or invalid; no discovery fallback ran.")
+        # The registry is the fleet. The drift sweep for unregistered repositories is
+        # supplemental: when it cannot finish, the registered rows are still read and
+        # the sweep's gap is reported as its own error.
+        try:
+            info = gitreal.registry_fleet_paths(r, registry_paths)
+        except OSError as exc:
+            info = gitreal.registry_fleet_paths(r, registry_paths, discover_drift=False)
+            info["discovery_errors"] = [str(exc)]
+        paths = list(info.get("present") or [])
     else:
         try:
             paths = gitreal.discover_repos(r)
@@ -241,12 +306,21 @@ def get_fleet(root: str = ".") -> dict:
     fs = gitreal.build_fleet_state(r, paths, _CFG, registry_paths=registry_paths or None)
     if not _adapter_current():
         return incomplete("MCP adapter changed during fleet inspection; reconnect and inspect again.")
+    discovery_errors = list(info.get("discovery_errors") or [])
+    read_errors = list(fs.get("read_errors", []))
+    if info.get("drift_missing"):
+        read_errors.append("Registered repositories are missing")
+    if discovery_errors:
+        more = f" (+{len(discovery_errors) - 1} more unreadable folders)" if len(discovery_errors) > 1 else ""
+        read_errors.append("Drift discovery incomplete: " + discovery_errors[0] + more)
     return {
         "root": r,
         "schema_version": gitreal.SCHEMA_VERSION,
         "generated_at": fs.get("generated_at"),
-        "read_complete": bool(fs.get("read_complete")) and not info.get("drift_missing"),
-        "read_errors": fs.get("read_errors", []) + (["Registered repositories are missing"] if info.get("drift_missing") else []),
+        "read_complete": bool(fs.get("read_complete")) and not info.get("drift_missing") and not discovery_errors,
+        "read_errors": read_errors,
+        "drift_discovery_complete": (not discovery_errors) if info else None,
+        "drift_discovery_errors": discovery_errors,
         "drift_missing": info.get("drift_missing", []),
         "drift_unregistered": info.get("drift_unregistered", []),
         "inventory_scope": fs.get("inventory_scope"),
@@ -273,7 +347,9 @@ def get_fleet(root: str = ".") -> dict:
     }
 
 
-def do_gitignore_add(path: str = ".", pattern: str = "") -> dict:
+def do_gitignore_add(path: str = "", pattern: str = "") -> dict:
+    if not _explicit_path(path):
+        return {"ok": False, "path": None, "error": _PATH_REQUIRED}
     if not isinstance(pattern, str) or not pattern.strip() or any(c in pattern for c in ("\n", "\r", "\0")):
         return {"ok": False, "path": _abs(path), "error": "One nonempty ignore pattern is required; no Git inspection ran."}
     state = _state(path)
@@ -293,7 +369,30 @@ except Exception:  # noqa: BLE001
     _HAVE_MCP = False
 
 if _HAVE_MCP:
-    mcp = FastMCP("git-real")
+    class _StrictFastMCP(FastMCP):
+        """Refuse argument names a tool does not declare, before the tool runs.
+
+        The SDK's argument model silently drops unknown keys, so a misspelled
+        `repo=` used to fall back to path="." and inspect the wrong repository.
+        """
+        async def call_tool(self, name, arguments):
+            tool = self._tool_manager.get_tool(name)
+            if tool is not None:
+                allowed = set((tool.parameters or {}).get("properties", {}))
+                unknown = sorted(set(arguments or {}) - allowed)
+                from mcp.server.fastmcp.exceptions import ToolError
+                if unknown:
+                    raise ToolError(f"Unknown argument(s) for {name}: {', '.join(unknown)}. "
+                                    f"Accepted: {', '.join(sorted(allowed))}. No Git inspection ran.")
+                # Every argument is a literal string. JSON null or another type is refused here,
+                # so omitted input, explicit null and the string "null" stay distinct.
+                for key, value in (arguments or {}).items():
+                    if not isinstance(value, str) or not value.strip() or "\x00" in value:
+                        raise ToolError(f"Argument {key} of {name} must be a non-empty JSON string; "
+                                        "omit it to use the documented default. No Git inspection ran.")
+            return await super().call_tool(name, arguments)
+
+    mcp = _StrictFastMCP("git-real")
 
     # Older supported SDKs have no annotation type/keyword. Keep registration
     # available there, while giving capable clients explicit mutation metadata.
@@ -310,13 +409,15 @@ if _HAVE_MCP:
         return mcp.tool()
 
     @_tool()
-    def git_real_status(path: str = ".", operation: str | None = None, target: str | None = None,
-                        request_id: str | None = None, expected_binding: str | None = None) -> dict:
+    def git_real_status(path: str = "", operation: str = "", target: str = "",
+                        request_id: str = "", expected_binding: str = "") -> dict:
         """Fresh schema-2 metadata for the actual repository root: complete/error state,
         exact operation decisions, conflicts, ignored and hidden-index counts, stashes,
         branches, worktrees, local-ref closeout and object-storage backlog evidence.
-        Optional operation: create_branch, switch_branch, fast_forward, delete_branch or
-        push_origin. Requires an exact refs/heads/<name> target and fresh request_id;
+        Optional operation: create_branch, switch_branch, fast_forward, delete_branch,
+        retire_branch (assessment only, no backup or removal),
+        push_origin or push_origin_initial (absent local origin/main, no remote-emptiness
+        claim). Requires an exact refs/heads/<name> target and fresh request_id;
         expected_binding revalidates a previous input_binding without executing Git.
         Require matching requested_action/actions entry ALLOW and safe=true. Git-safety
         evidence never grants ownership or publication authority.
@@ -324,38 +425,64 @@ if _HAVE_MCP:
         total and truncation of the bounded current-upstream subjects, not publication
         proof. Remote state uses LOCAL_TRACKING_REFS_ONLY, not live network verification. Deep stash and
         push-weight telemetry are deferred for speed. Scores never authorize deletion.
-        Reconnect after source upgrades; a stale loaded process fails closed."""
+        Reconnect after source upgrades; a stale loaded process fails closed.
+        Pass path explicitly. Without it, an operation request is refused before inspection
+        and a plain status is a diagnostic read whose actions are all BLOCK (path_defaulted).
+        Unknown argument names are refused. Always check that root is the intended repository."""
+        operation, target, request_id, expected_binding = (
+            v or None for v in (operation, target, request_id, expected_binding))
         return get_status(path, operation, target, request_id, expected_binding)
 
     @_tool()
-    def is_safe_to_commit(path: str = ".") -> dict:
+    def is_safe_to_commit(path: str = "") -> dict:
         """Check a plain commit of the inspected index. Require safe=true and decision=ALLOW.
         Does not approve commit -a, path arguments, amend, or a future modified index.
-        No staged candidate is BLOCK, not approval to stage arbitrary working files."""
+        No staged candidate is BLOCK, not approval to stage arbitrary working files.
+        path is required."""
+        if not _explicit_path(path):
+            return _path_refusal("commit_index")
         return check_commit(path)
 
     @_tool()
-    def is_safe_to_discard(path: str = ".", operation: str | None = None, target: str | None = None) -> dict:
+    def is_safe_to_discard(path: str = "", operation: str = "", target: str = "") -> dict:
         """Read-only safety check for one EXACT operation: discard_tracked, clean_untracked,
         clean_ignored, reset_hard (requires target commit), or drop_stash (requires stash ref).
         Missing/unsupported operations are BLOCK, even with a clean tree. Require safe=true
         and decision=ALLOW. Scores never authorize deletion. Evidence is bound to the
-        inspected root, HEAD, index and resolved target, not future concurrent changes."""
+        inspected root, HEAD, index and resolved target, not future concurrent changes.
+        path is required."""
+        operation, target = operation or None, target or None
+        if not _explicit_path(path):
+            return _path_refusal(operation)
         return check_discard(path, operation, target)
 
 
     @_tool()
-    def git_real_fleet(root: str = ".") -> dict:
+    def git_real_fleet(root: str = "") -> dict:
         """Read selected repositories from the fleet registry, or bounded folder discovery.
         Returns per-repository schema-2 actions, closeout evidence and inventory errors.
         Missing/empty/unreadable scope is not a complete fleet; remote-owner hints never
-        exclude selected repositories from totals. This is not blanket action permission."""
-        return get_fleet(root)
+        exclude selected repositories from totals. An unfinished sweep for unregistered
+        repositories keeps the registered rows, is incomplete, and names the unreadable
+        folders in drift_discovery_errors. This is not blanket action permission.
+        Omitting root reads the server's working directory (diagnostic default)."""
+        result = get_fleet(root if _explicit_path(root) else ".")
+        result["root_defaulted"] = not _explicit_path(root)
+        if result["root_defaulted"]:
+            for row in result.get("repos", []):
+                _withhold_authorization(row)
+        return result
 
     @_tool(read_only=False)
-    def gitignore_add(path: str = ".", pattern: str = "") -> dict:
-        """Append a pattern to a repo's .gitignore (e.g. 'dist/' or '.env')."""
+    def gitignore_add(path: str = "", pattern: str = "") -> dict:
+        """Append a pattern to a repo's .gitignore (e.g. 'dist/' or '.env'). path is required."""
+        if not _explicit_path(path):
+            return {"ok": False, "path": None, "error": _PATH_REQUIRED}
         return do_gitignore_add(path, pattern)
+
+    # Advertise the same rule the dispatch enforces.
+    for _registered in mcp._tool_manager.list_tools():
+        _registered.parameters["additionalProperties"] = False
 
 
 def main():

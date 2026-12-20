@@ -10,14 +10,14 @@ MCP_SOURCE=SOURCE.parent/'gitreal_mcp.py'
 
 def extract():
     tree=ast.parse(SOURCE.read_text());nodes=[ast.ImportFrom(module='__future__',names=[ast.alias(name='annotations')],level=0)]
-    names={'load_registry_repo_paths','discover_all_git','registry_fleet_paths','discover_repos','repo_summary','_hook_verdict','_repo_is_verified_clean','build_fleet_state','render_fleet_html','make_fleet_handler','run_fleet','atomic_write_text','json_for_script','html_text','_fleet_failure_state'}
+    names={'_run_fleet','_invalidate_fleet_row','drift_discovery_note','load_registry_repo_paths','discover_all_git','registry_fleet_paths','discover_repos','repo_summary','_hook_verdict','_repo_is_verified_clean','build_fleet_state','render_fleet_html','make_fleet_handler','run_fleet','atomic_write_text','json_for_script','html_text','_fleet_failure_state'}
     for n in tree.body:
         if isinstance(n,ast.Assign):
             try:ast.literal_eval(n.value)
             except (ValueError,TypeError):continue
             nodes.append(n)
         elif isinstance(n,ast.FunctionDef) and n.name in names:nodes.append(n)
-        elif isinstance(n,ast.ClassDef) and n.name=='FleetApp':nodes.append(n)
+        elif isinstance(n,ast.ClassDef) and n.name in {'FleetApp','FairWorkGate'}:nodes.append(n)
     env=types.SimpleNamespace(**vars(os));env.environ={'AUTHORED':'only'}
     s={'os':env,'threading':threading,'datetime':datetime,'timezone':timezone,'json':json,'re':re,'sys':sys,'time':time,'tempfile':tempfile,'http':http,'html':html,'stat':stat,'SKIP_WALK_DIRS':{'.git','.git-real','node_modules'},'GitRepo':lambda *a: (_ for _ in ()).throw(AssertionError('No repository backend'))}
     exec(compile(ast.fix_missing_locations(ast.Module(body=nodes,type_ignores=[])),str(SOURCE),'exec'),s)
@@ -44,6 +44,8 @@ class PublicFleetBoundaries(unittest.TestCase):
         actual=dict(os.environ);self.addCleanup(lambda:self.assertEqual(actual,dict(os.environ)))
         tmp=tempfile.TemporaryDirectory(prefix='public-fleet-authored-');self.addCleanup(tmp.cleanup);self.root=Path(tmp.name);self.s=extract();self.calls=[]
         self.s['repo_summary']=lambda p,c:self.row(p)
+        self.s['FleetSummaryCache']=lambda root:types.SimpleNamespace(
+            retain=lambda paths:None,prepare=lambda paths,config:None,read=self.s['repo_summary'])
         self.s['discover_repos']=lambda root,**kw:self.calls.append(('discovery',kw)) or []
         self.s['registry_fleet_paths']=lambda root,paths,**kw:{'present':list(paths),'drift_missing':[],'drift_unregistered':[]}
     def row(self,path,**kw):
