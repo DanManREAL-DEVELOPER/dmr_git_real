@@ -97,6 +97,17 @@ class ReleaseAdmissionBoundaries(unittest.TestCase):
     def test_run_preserves_code_output_and_bounded_command_contract(self):
         seen=[];self.process.run=lambda *a,**kw:seen.append((a,kw)) or types.SimpleNamespace(returncode=7,stdout='authored output\n',stderr='authored diagnostic')
         self.assertEqual(self.run_function(['authored-command']),(7,'authored output\nauthored diagnostic'));self.assertEqual(seen[0][1]['timeout'],240);self.assertEqual(seen[0][1]['cwd'],str(self.root));self.assertIs(seen[0][1]['check'],False)
+    def test_only_full_pytest_run_gets_a_longer_deadline(self):
+        deadlines = []
+        def runner(*args, **options):
+            deadlines.append(options["timeout"])
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        self.process.run = runner
+        self.run_function(["authored-python", "-m", "pytest", "-q", "tests"])
+        self.run_function(["authored-python", "gitreal.py", ".", "--quick", "--json"])
+        self.run_function(["authored-python", "-m", "pytest", "-q", "other"])
+        self.assertEqual(deadlines, [900, 240, 240])
+
     def test_run_reports_os_timeout_and_decode_failures(self):
         for error in [OSError('authored unavailable'),subprocess.TimeoutExpired(['authored-command'],240),UnicodeDecodeError('utf-8',b'\xff',0,1,'authored decode failure')]:
             with self.subTest(error=type(error).__name__):

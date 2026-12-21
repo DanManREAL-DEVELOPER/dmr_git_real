@@ -81,7 +81,8 @@ def run(command: list[str]) -> tuple[int, str]:
             text=True,
             capture_output=True,
             check=False,
-            timeout=240,
+            # The complete suite starts many real Git processes on each platform.
+            timeout=900 if command[1:] == ["-m", "pytest", "-q", "tests"] else 240,
         )
     except (OSError, UnicodeError, subprocess.TimeoutExpired) as exc:
         return 1, str(exc)
