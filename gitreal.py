@@ -280,6 +280,11 @@ def _fleet_checkpoint():
     _fleet_work_timeout(float("inf"))
 
 
+def _native_git_path(path: str) -> str:
+    """Translate Git for Windows separators without resolving aliases or dot segments."""
+    return path.replace("/", os.sep)
+
+
 class GitRepo:
     def __init__(self, root: str, *, git_environment: dict[str, str] | None = None):
         self.root = os.path.abspath(root)
@@ -483,7 +488,7 @@ class GitRepo:
                 continue
             key, _, value = field.partition(" ")
             if key == "worktree":
-                row["path"] = value
+                row["path"] = _native_git_path(value)
             else:
                 row[key] = value or True
         if row:
@@ -1738,8 +1743,8 @@ def _ref_operation_inputs(repo: GitRepo, state: dict) -> tuple[dict, dict]:
     paths = _ref_read(repo, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir").splitlines()
     if len(paths) != 2:
         raise ValueError("Git directory topology evidence is incomplete.")
-    gitdir, common = paths
-    for path in paths:
+    gitdir, common = map(_native_git_path, paths)
+    for path in (gitdir, common):
         if path != os.path.realpath(path) or not stat.S_ISDIR(os.lstat(path).st_mode):
             raise ValueError("Git metadata directories must be ordinary canonical directories.")
     for directory in {gitdir, common}:
@@ -1840,6 +1845,7 @@ def _ref_operation_inputs(repo: GitRepo, state: dict) -> tuple[dict, dict]:
     if hashlib.sha256(cfg.encode("utf-8", "surrogateescape")).hexdigest() != storage.get("config_fingerprint"):
         raise ValueError("Git configuration changed since inspection; refresh.")
     index_path = _ref_read(repo, "rev-parse", "--path-format=absolute", "--git-path", "index").rstrip("\n")
+    index_path = _native_git_path(index_path)
     if index_path != os.path.realpath(index_path) or not stat.S_ISREG(os.lstat(index_path).st_mode):
         raise ValueError("The real index must be an ordinary canonical file.")
     with open(index_path, "rb") as stream:
@@ -1967,6 +1973,7 @@ def _retire_worktree_evidence(worktree: dict, primary_root: str) -> dict:
     if markers.get("index_locked") or markers.get("active_operations"):
         raise ValueError("The holding worktree has an index lock or an unfinished Git operation.")
     gitdir = _ref_read(wrepo, "rev-parse", "--path-format=absolute", "--git-dir").rstrip("\n")
+    gitdir = _native_git_path(gitdir)
     if gitdir != os.path.realpath(gitdir) or not stat.S_ISDIR(os.lstat(gitdir).st_mode):
         raise ValueError("The holding worktree's Git directory is not ordinary.")
     index_path = os.path.join(gitdir, "index")

@@ -154,6 +154,25 @@ def test_reviewed_artifacts_only_apply_after_commit(repo):
     assert check() == "BLOCK"
 
 
+@pytest.mark.parametrize("metadata", ["--git-common-dir", "index"])
+def test_git_reported_path_keeps_aliases_blocked(repo, monkeypatch, metadata):
+    original = gitreal._ref_read
+
+    def with_alias(owner, *args, **kwargs):
+        value = original(owner, *args, **kwargs)
+        if args[-1] == metadata:
+            # Same location, noncanonical spelling. Separator translation must preserve it.
+            return value.replace("/.git", "/./.git")
+        return value
+
+    monkeypatch.setattr(gitreal, "_ref_read", with_alias)
+    before = snapshot(repo)
+    action = adapter.get_status(str(repo), "create_branch", "refs/heads/tmp", uuid.uuid4().hex)["requested_action"]
+    assert action["decision"] == "BLOCK" and not action["safe"]
+    assert "canonical" in " ".join(action["reasons"])
+    assert snapshot(repo) == before
+
+
 def test_initial_push_checks_local_refs_only(repo):
     git(repo, "remote", "add", "origin", "https://example.invalid/offline.git")
     before = snapshot(repo)

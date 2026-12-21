@@ -228,7 +228,7 @@ class PublicFleetBoundaries(unittest.TestCase):
         self.assertEqual(self.run_cli(self.args())[0],0)
         state=json.loads((d/'git-real-fleet.json').read_text());self.assertEqual([r['path'] for r in state['repos']],[str(child)])
     def test_discovery_success_after_failure_recovers(self):
-        app=self.app(registry_paths=['/authored/one']);app.config['quick']=True
+        app=self.app(registry_paths=[str(self.root/'one')]);app.config['quick']=True
         original=self.s['registry_fleet_paths'];self.s['registry_fleet_paths']=lambda *a,**k:(_ for _ in ()).throw(OSError('authored denial'))
         self.assertFalse(app.rescan()['read_complete']);self.s['registry_fleet_paths']=original;self.assertTrue(app.rescan()['read_complete'])
     def test_hook_metadata_failure_is_unknown_without_fallback_probe(self):
